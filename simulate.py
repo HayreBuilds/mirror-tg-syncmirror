@@ -883,7 +883,9 @@ def test_model_cleanup() -> None:
 
 def test_event_answer() -> None:
     print("\n\033[1mevent answer\033[0m")
-    ref = "-1002943630631"
+    # A synthetic source keeps this deterministic as the live class group
+    # accumulates newer posts during the day.
+    ref = "sim-ev-ref"
     old_sources = A.SET.get("class_sources")
     A.SET["class_sources"] = [ref]
     now = time.time()
@@ -1346,6 +1348,51 @@ async def test_smart_plan() -> None:
           str([t["kind"] for t in p["tasks"]]))
 
 
+async def test_feed_separation() -> None:
+    """The feed must never be pointed at a Syncourse chat."""
+    print("\n\033[1mfeed separation\033[0m")
+    check("Syncourse forum is a forbidden destination",
+          A.forbidden_target(None, "-1004340808889"))
+    check("decorated Syncourse title is forbidden",
+          A.forbidden_target(SimpleNamespace(id=42, title="Syncourse Vault"), ""))
+    check("our own feed group is allowed",
+          not A.forbidden_target(None, "-1003918842363"))
+    check("existing internship topic matches current label",
+          A._topic_title_match(A.norm("🎓 internships"),
+                               A.norm("🎓 internships & scholarships")))
+    check("scholarships topic does not take the internship topic",
+          not A._topic_title_match(A.norm("🎓 internships"),
+                                   A.norm("🏆 scholarships")))
+
+    old_target = A.SET.get("target_chat")
+    old_topics = dict(A.SET.get("topics") or {})
+    old_worker = A.WORKER[0]
+    old_resolve = A.resolve_target_ref
+
+    async def fake_resolve(_client, ref):
+        return SimpleNamespace(id=4340808889, title="Syncourse",
+                               username="-1004340808889")
+
+    try:
+        A.SET["target_chat"] = "-1003918842363"
+        A.SET["topics"] = dict(old_topics)
+        A.WORKER[0] = None
+        A.resolve_target_ref = fake_resolve
+        ev = FakeEvent()
+        handled = await A.command(ev, "/feed", ["target", "-1004340808889"])
+        check("/feed target refuses Syncourse",
+              handled and "Syncourse" in (ev.text or ""),
+              (ev.text or "").splitlines()[0] if ev.text else "no text")
+        check("refused target leaves settings unchanged",
+              A.SET.get("target_chat") == "-1003918842363",
+              str(A.SET.get("target_chat")))
+    finally:
+        A.SET["target_chat"] = old_target
+        A.SET["topics"] = old_topics
+        A.WORKER[0] = old_worker
+        A.resolve_target_ref = old_resolve
+
+
 async def test_mirror_echo() -> None:
     """Mirror posts landing in the bot's own DM must never be answered."""
     B.MIRROR_POSTED.clear()
@@ -1392,6 +1439,7 @@ async def main() -> int:
     await test_task_bus()
     await test_orchestrator()
     await test_smart_plan()
+    await test_feed_separation()
     await test_mirror_echo()
     if args.rag:
         await test_rag()

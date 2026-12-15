@@ -1884,6 +1884,62 @@ def target_label() -> str:
     return t
 
 
+# Syncourse is a separate project with its own bot, channel and groups. Our
+# feed has its own forum and must never write into Syncourse, even if one of
+# its ids is pasted into a destination setting.
+_SYNC_FORBIDDEN_IDS = {
+    "-1004340808889",       # Syncourse forum
+    "-1005774572662",       # Syncourse Vault
+    "-1003949840205",       # Syncourse · Community
+    "-1003936811372",       # Syncourse · Courses
+}
+
+
+def forbidden_target(ent=None, ref: str = "") -> bool:
+    """True when this destination belongs to Syncourse, not SyncMirror."""
+    ref = str(ref or "").strip().lower()
+    keys = {ref}
+    if ref.lstrip("-").isdigit():
+        raw = ref.lstrip("-")
+        keys.update({raw, "-" + raw, "-100" + raw})
+    if ent is not None:
+        eid = str(getattr(ent, "id", 0) or 0)
+        if eid and eid != "0":
+            keys.update({eid, "-" + eid, "-100" + eid})
+            try:
+                keys.add(str(bot_chat_id(ent)))
+            except Exception:
+                pass
+    if keys & _SYNC_FORBIDDEN_IDS:
+        return True
+    blob = " ".join((
+        ref,
+        str(getattr(ent, "title", "") or ""),
+        str(getattr(ent, "username", "") or ""),
+    )).lower()
+    return "syncourse" in blob
+
+
+async def resolve_target_ref(client, ref: str):
+    """Resolve a destination ref (invite link, @name or id) without saving it."""
+    ref = str(ref or "").strip()
+    if not ref:
+        return None
+    if "t.me/+" in ref or ref.startswith("+"):
+        h = ref.split("+")[-1].rstrip("/")
+        r = await client(functions.messages.CheckChatInviteRequest(h))
+        return getattr(r, "chat", None)
+    if ref.lstrip("-").isdigit():
+        cached = cached_entity(ref, client)
+        if cached is not None:
+            return cached
+        return await client.get_entity(int(ref))
+    cached = cached_entity(ref, client)
+    if cached is not None:
+        return cached
+    return await client.get_entity(ref)
+
+
 async def target(client):
     """The destination entity, resolved from an invite link or a username/id."""
     if _TARGET[0] is not None:
@@ -1891,24 +1947,19 @@ async def target(client):
     ref = str(SET.get("target_chat") or "").strip()
     if not ref:
         return None
-    if "t.me/+" in ref or ref.startswith("+"):
-        h = ref.split("+")[-1].rstrip("/")
-        r = await client(functions.messages.CheckChatInviteRequest(h))
-        ent = getattr(r, "chat", None)
-    elif ref.lstrip("-").isdigit():
-        cached = cached_entity(ref, client)
-        if cached is not None:
-            _TARGET[0] = cached
-            return cached
-        ent = await client.get_entity(int(ref))
-    else:
-        cached = cached_entity(ref, client)
-        if cached is not None:
-            _TARGET[0] = cached
-            return cached
-        ent = await client.get_entity(ref)
+    ent = await resolve_target_ref(client, ref)
+    if forbidden_target(ent, ref):
+        raise RuntimeError(
+            "refusing a Syncourse destination; SyncMirror only posts to its "
+            "own feed group")
     _TARGET[0] = ent
     return ent
+
+
+def _topic_title_match(existing: str, want: str) -> bool:
+    """Match a topic by normalised title, allowing one to be a prefix."""
+    return (existing == want or want.startswith(existing + " ")
+            or existing.startswith(want + " "))
 
 
 async def ensure_topics(client) -> dict:
@@ -1924,10 +1975,41 @@ async def ensure_topics(client) -> dict:
     topics = dict(SET.get("topics") or {})
     if not forum:
         return topics
+    # Reuse topics that already exist in the forum so re-pointing the
+    # destination (or losing the mapping) never creates duplicate topics.
+    existing: dict[str, list[int]] = {}
+    try:
+        getter = getattr(functions.messages, "GetForumTopicsRequest", None)
+        if getter is not None:
+            res = await client(getter(
+                peer=ent, offset_date=None, offset_id=0, offset_topic=0,
+                limit=100, q=None))
+            for t in getattr(res, "topics", []) or []:
+                title = norm(getattr(t, "title", "") or "")
+                tid = int(getattr(t, "id", 0) or 0)
+                if title and tid:
+                    existing.setdefault(title, []).append(tid)
+    except Exception as e:
+        log(f"topic scan: {type(e).__name__}: {e}")
     for cat in TOPICS:
         if resolve_alias(cat) != cat:
             continue                      # merged into another topic
         if topics.get(cat):
+            continue
+        want = norm(CAT_LABEL[cat])
+        reused = False
+        for title, ids in existing.items():
+            if ids and _topic_title_match(title, want):
+                tid = ids.pop(0)
+                topics[cat] = tid
+                db().execute(
+                    "insert or replace into topics(cat, topic_id) values (?,?)",
+                    (cat, tid))
+                db().commit()
+                log(f"topic {cat} reused -> {tid}")
+                reused = True
+                break
+        if reused:
             continue
         try:
             create = (getattr(functions.messages, "CreateForumTopicRequest", None)
@@ -8001,17 +8083,36 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             if SET["collect_enabled"] and worker is not None:
                 asyncio.create_task(run_now(bot, worker, uid))
         elif sub == "target" and len(args) > 1:
-            SET["target_chat"] = args[1]
+            ref = args[1].strip()
+            worker_client = WORKER[0] or bot
+            try:
+                ent = await resolve_target_ref(worker_client, ref)
+                err = ""
+            except Exception as e:
+                ent = None
+                err = f"{type(e).__name__}: {e}"
+            if ent is None:
+                await event.respond(ui.error_card(
+                    "Cannot resolve destination", f"`{ref}`",
+                    "Check the id or link." + (f" _{err[:120]}_" if err else "")))
+                return True
+            if forbidden_target(ent, ref):
+                await event.respond(ui.error_card(
+                    "Separate destination", f"`{ref}`",
+                    "That chat belongs to **Syncourse**. SyncMirror only posts "
+                    "to its own feed group."))
+                return True
+            SET["target_chat"] = ref
             SET["topics"] = {}
             _TARGET[0] = None
             save()
-            topics = await ensure_topics(WORKER[0] or bot)
+            topics = await ensure_topics(worker_client)
             if topics:
-                await event.respond(f"🎯 Destination set to `{args[1]}` with "
+                await event.respond(f"🎯 Destination set to `{ref}` with "
                                     f"{len(topics)} topic(s).")
             else:
                 await event.respond(
-                    ui.error_card("Cannot create topics", f"`{args[1]}`",
+                    ui.error_card("Cannot create topics", f"`{ref}`",
                                   "Add the bot to that forum group as admin with "
                                   "**Manage Topics**, then run `/feed target` again."))
         elif sub == "topic" and len(args) > 2 and args[1] in CATS:
