@@ -419,6 +419,20 @@ def _phone_ok(raw: str) -> bool:
     return bool(re.fullmatch(r"\+?\d{7,15}", s))
 
 
+def masked_log_text(uid: int, text: str, limit: int = 110) -> str:
+    """Never write login secrets (phone/code/password) to the log."""
+    raw = text or ""
+    lstate = LOGIN.get(int(uid or 0)) or {}
+    if lstate.get("step") in ("phone", "code", "password"):
+        return f"<{lstate['step']} input>"
+    low = raw.lower()
+    if low.startswith(("/password ", "/pass ")):
+        return "/password <hidden>"
+    if low.startswith("/link "):
+        return "/link <hidden>"
+    return raw[:limit]
+
+
 async def drop_user_session(uid: int, forget: bool = False) -> None:
     uid = int(uid or 0)
     LOGIN.pop(uid, None)
@@ -3329,14 +3343,7 @@ def main() -> None:
         if getattr(event.message, "fwd_from", None):
             return  # relay traffic from the feed, not a command
         text = (event.raw_text or "").strip()
-        lstate = LOGIN.get(uid) or {}
-        shown = text[:110]
-        if lstate.get("step") in ("phone", "code", "password"):
-            shown = f"<{lstate['step']} input>"
-        elif text.lower().startswith(("/password ", "/pass ")):
-            shown = "/password <hidden>"
-        elif text.lower().startswith("/link "):
-            shown = "/link <hidden>"
+        shown = masked_log_text(uid, text)
         print(f"[{dt.datetime.now():%H:%M:%S}] in {uid} chat={event.chat_id} "
               f"msg={mid}: {shown!r} "
               f"step={SESSIONS.get(uid, {}).get('step', '-')}", flush=True)
@@ -3599,8 +3606,8 @@ def main() -> None:
                         mark_handled(cid, mid)
                         continue
                     text = m.get("text") or ""
-                    print(f"[inbox] recovered {cid} #{mid}: {text[:90]!r}",
-                          flush=True)
+                    print(f"[inbox] recovered {cid} #{mid}: "
+                          f"{masked_log_text(cid, text, 90)!r}", flush=True)
                     try:
                         # on_message() records the id itself; marking it here
                         # would make its own duplicate guard drop the message
