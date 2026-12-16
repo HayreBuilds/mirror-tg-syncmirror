@@ -679,11 +679,17 @@ async def resolve(client, parsed: dict, join: bool):
                 pass
             raise SystemExit(
                 f"Cannot access private chat {chat} (t.me/c/ link).\n"
-                "A private channel has no username, so the bot can only reach it\n"
-                "if it is a member. Do one of these, then run again:\n"
-                "  1. add the bot to that channel (member is enough), or send its\n"
-                "     invite link: https://t.me/+INVITE_HASH/<msg> and the bot joins\n"
-                "  2. or ask the channel owner for its public @username and use that")
+                "A private channel has no username, so only an account that is\n"
+                "already a member can read it. The account used for this link\n"
+                "is not a member. Do one of these:\n"
+                "  - in the bot: send /link and link your own Telegram account\n"
+                "    (the owner's account cannot see channels only you are in),\n"
+                "    or ask the owner to join it with the SESSION account\n"
+                "  - join that channel with the account, then send the links\n"
+                "    again\n"
+                "  - or paste its invite link: https://t.me/+INVITE_HASH/<msg>\n"
+                "    so the account joins\n"
+                "  - or use the channel's public @username if it has one")
     # A channel the feed already resolved needs no second ResolveUsername call.
     # Reusing the cached access_hash also keeps the account out of flood waits.
     try:
@@ -705,8 +711,10 @@ async def resolve(client, parsed: dict, join: bool):
     except (ValueError, ChannelPrivateError):
         if not join:
             raise SystemExit(
-                f"Cannot access @{chat}: the bot is not a member.\n"
-                "Add @syncourse_bot to that chat, or use an invite link with --join.")
+                f"Cannot access @{chat}: the mirror's account is not a member.\n"
+                "Join that chat with the account used for mirroring (owner:\n"
+                "SESSION; other users: their /link account), or paste an invite "
+                "link with --join.")
         return await client.join_chat(chat)
 
 

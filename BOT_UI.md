@@ -7,8 +7,9 @@
 
 1. In Telegram, open `@syncourse` -> **Add members** -> `@SyncMirrorBot`.
 2. Make it **admin** with *Post messages* (recommended), or ensure members may post.
-3. Same for any private source channel: add `@SyncMirrorBot` as a member
-   (public sources need nothing).
+3. For private source channels, the mirroring **account** must be a member:
+   the owner's `SESSION` account, or each allowed person's own account
+   linked with `/link` (see below). Public sources need nothing.
 
 ## Run
 
@@ -72,7 +73,29 @@ one-tap **Allow** button in DM. The allowlist is managed inside the bot:
 
 Changes apply immediately and are saved in `allowlist.json` (gitignored), so
 they survive restarts. The owner can never be removed. `ALLOWED_USERS` in
-`.env` stays the seed list.
+`.env` stays the seed list. Removing someone also drops and deletes their
+linked session.
+
+## Linking your own account (`/link`)
+
+The owner keeps using the main `SESSION` account from `.env`. Every other
+allowed person links their own Telegram account once so private channels and
+groups **they** are a member of work:
+
+1. send `/link` in the bot chat
+2. send your phone number in international format (e.g. `+251912345678`)
+3. send the login code Telegram sends you (and the 2FA password if enabled)
+
+After that, requests from your chat read, copy, verify and delete with your
+linked account; the default destination is your own bot DM, and the owner's
+session is never used for your request. `/unlink` removes the linked session.
+
+* phone, code and password messages are masked in `bot_ui.log` and deleted
+  when Telegram allows
+* sessions live in `user_sessions.json` (chmod 600, gitignored) and reconnect
+  automatically after a restart
+* an allowed user who has not linked an account is asked to `/link` instead
+  of falling back to the owner's session
 
 ## Notes
 
@@ -112,6 +135,8 @@ The bot verifies the range, shows the preview, and uses the default destination
 | `/start` or `/mirror` | begin the guided flow |
 | `/status` | idle/busy, default target, current range |
 | `/cancel` | drop the current setup |
+| `/link` | link your own account for private channels (`/link <phone>`) |
+| `/unlink` | remove your linked account |
 | `/help` | short instructions |
 
 BotFather command list:
@@ -134,22 +159,25 @@ messages **into the chat where you talk to it** (the bot DM). No group needed.
 
 ## Private channels / groups (`t.me/c/...`)
 
-A private chat has no username, so the bot can only read it if it is a member.
+A private chat has no username, so only an account that is already a member
+can read it. The requester's mirroring account must be a member:
 
-1. **Best:** add `@SyncMirrorBot` to the channel/group (admin with *Post
-   messages* + history is ideal). Then the normal `t.me/c/<id>/<msg>` links work.
-2. **Invite link:** send the invite link alone (`https://t.me/+HASH`) and the bot
-   joins; or include the messages: `https://t.me/+HASH/39 https://t.me/+HASH/57`.
-3. If the bot is refused (`ChatInviteRequestAdminApproval` etc.), an admin must
-   approve it or add it directly.
+* **owner** — the `SESSION` account from `.env`
+* **other allowed users** — link your own account with `/link` first
 
-## Private channels / groups — account engine (recommended)
+Then normal `t.me/c/<id>/<msg>` links work and are copied server-side with
+that account. The owner's account cannot see private chats only you are in.
 
-A bot cannot read a chat it was never added to. Your own account already can,
-so the bot can use **your account** as the engine: it reads/copies server-side
-(no downloads, no re-upload) and still talks to you in the bot chat.
+Invite links (`https://t.me/+HASH` or `...+/HASH/39 ...+/HASH/57`) still work
+for the owner's session (or a linked user's account): it joins the chat, then
+the range can be mirrored. If the account is refused
+(`ChatInviteRequestAdminApproval` etc.), an admin must approve or add it.
 
-Link the account once — either way writes `SESSION=…` to `.env`:
+## Owner account engine (`SESSION`)
+
+The owner's `SESSION` reads/copies server-side (no downloads, no re-upload)
+and still talks to you in the bot chat. Link the owner account once — either
+way writes `SESSION=…` to `.env`:
 
 **QR (no phone number needed)**
 ```bash
@@ -195,7 +223,7 @@ tail -f bot_ui.log
 The supervisor matters: when this machine loses connectivity for a while,
 Telethon gives up after its retries; the supervisor relaunches it in 5 s.
 
-## Linking the account (QR + 2FA)
+## Linking the owner account (QR + 2FA)
 
 ```bash
 ./.venv/bin/python -u qr_web.py

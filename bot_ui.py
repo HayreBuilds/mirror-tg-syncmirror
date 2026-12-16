@@ -30,6 +30,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from telethon import Button, TelegramClient, events, utils
+from telethon.errors import (
+    FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
+    PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
@@ -152,15 +155,25 @@ def save_allowlist() -> None:
 ALLOW: dict = load_allowlist()
 
 
+def _owners() -> set[int]:
+    """Owner ids; fall back to env until cfg() has populated OWNER_IDS."""
+    if OWNER_IDS:
+        return set(OWNER_IDS)
+    ids = _id_set(os.environ.get("OWNER_ID"))
+    if not ids:
+        ids = _id_set(os.environ.get("ALLOWED_USERS"))
+    return ids
+
+
 def is_owner(uid: int) -> bool:
-    return int(uid or 0) in OWNER_IDS
+    return int(uid or 0) in _owners()
 
 
 def refresh_allowlist() -> set[int]:
     """Rebuild the live set: env seed + saved users − removed, plus owner."""
     allowed = (_id_set(os.environ.get("ALLOWED_USERS"))
                | set(ALLOW["users"])) - set(ALLOW["denied"])
-    allowed |= set(OWNER_IDS)
+    allowed |= set(_owners())
     CFG["allowed"] = allowed
     return allowed
 
@@ -184,7 +197,7 @@ def allow_add(uid: int, name: str = "") -> bool:
 def allow_remove(uid: int) -> bool:
     """Remove one person. The owner can never be removed."""
     uid = int(uid or 0)
-    if uid <= 0 or uid in OWNER_IDS:
+    if uid <= 0 or uid in _owners():
         return False
     was_allowed = uid in (CFG.get("allowed") or set())
     ALLOW["users"] = [u for u in ALLOW["users"] if u != uid]
@@ -194,6 +207,12 @@ def allow_remove(uid: int) -> bool:
     ALLOW["pending"].pop(uid, None)
     refresh_allowlist()
     save_allowlist()
+    if uid in USER_ACCOUNTS or uid in USER_CLIENTS or uid in LOGIN:
+        try:
+            asyncio.get_running_loop().create_task(
+                drop_user_session(uid, forget=True))
+        except Exception:
+            pass
     return was_allowed
 
 
@@ -334,6 +353,431 @@ INFLIGHT: set[int] = set()           # being handled right now
 UPD_OFFSET: int | None = None  # Bot API getUpdates offset
 
 
+# ---------------------------------------------------------- user sessions --
+# Each allowed user may link their own Telegram account so links to private
+# channels *they* are a member of can be read and copied with their own
+# session. The owner keeps using SESSION from .env (WORKER). This is only for
+# the mirror control panel; the human-DM assistant engine stays on WORKER.
+USER_SESSIONS_FILE = HERE / "user_sessions.json"
+USER_CLIENTS: dict[int, TelegramClient] = {}
+LOGIN: dict[int, dict] = {}
+
+
+def load_user_sessions() -> dict:
+    try:
+        data = json.loads(USER_SESSIONS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+USER_ACCOUNTS: dict[str, dict] = load_user_sessions()
+
+
+def save_user_sessions() -> None:
+    try:
+        tmp = USER_SESSIONS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(USER_ACCOUNTS, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        tmp.replace(USER_SESSIONS_FILE)
+        try:
+            os.chmod(USER_SESSIONS_FILE, 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[link] save failed: {type(e).__name__}: {e}", flush=True)
+
+
+def linked_info(uid: int) -> dict | None:
+    return USER_ACCOUNTS.get(str(int(uid or 0)))
+
+
+def client_for_uid(uid: int, fallback=None):
+    """Session that reads/copies/verifies for this requester, or None.
+
+    Never hand the owner's WORKER session to a non-owner: they must have
+    their own linked session (or use the bot client in bot-engine mode).
+    """
+    uid = int(uid or 0)
+    if uid and uid not in _owners():
+        own = USER_CLIENTS.get(uid)
+        if own is not None:
+            return own
+        if TARGET_ENGINE != "user":
+            return fallback
+        return None
+    if TARGET_ENGINE != "user":
+        return WORKER or fallback
+    return WORKER
+
+
+def _phone_ok(raw: str) -> bool:
+    s = re.sub(r"[\s\-()]", "", raw or "")
+    return bool(re.fullmatch(r"\+?\d{7,15}", s))
+
+
+async def drop_user_session(uid: int, forget: bool = False) -> None:
+    uid = int(uid or 0)
+    LOGIN.pop(uid, None)
+    old = USER_CLIENTS.pop(uid, None)
+    if old is not None:
+        try:
+            await old.disconnect()
+        except Exception:
+            pass
+    if forget and USER_ACCOUNTS.pop(str(uid), None) is not None:
+        save_user_sessions()
+
+
+async def start_user_session(uid: int, meta: dict):
+    """Connect one stored per-user session (used at startup)."""
+    sess = str((meta or {}).get("session") or "")
+    if not sess:
+        return None
+    c = TelegramClient(StringSession(sess), CFG["api_id"], CFG["api_hash"],
+                       connection_retries=5, retry_delay=2,
+                       request_retries=5, timeout=30)
+    try:
+        await asyncio.wait_for(c.connect(), 30)
+        if not await asyncio.wait_for(c.is_user_authorized(), 20):
+            await c.disconnect()
+            return None
+    except Exception:
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+        raise
+    USER_CLIENTS[int(uid)] = c
+    return c
+
+
+async def restore_user_sessions() -> None:
+    """Reconnect saved per-user sessions after a restart."""
+    for key, meta in list(USER_ACCOUNTS.items()):
+        try:
+            uid = int(key)
+        except (TypeError, ValueError):
+            continue
+        if uid not in (CFG.get("allowed") or set()):
+            print(f"[link] {uid} is not allowed anymore; dropping session",
+                  flush=True)
+            USER_ACCOUNTS.pop(key, None)
+            save_user_sessions()
+            continue
+        try:
+            c = await start_user_session(uid, meta)
+        except Exception as e:
+            print(f"[link] restore {uid} failed: {type(e).__name__}: {e}",
+                  flush=True)
+            # a temporary network failure must not delete a valid session
+            if "AuthKey" in type(e).__name__ or "Unauthorized" in type(e).__name__:
+                USER_ACCOUNTS.pop(key, None)
+                save_user_sessions()
+            continue
+        if c is None:
+            print(f"[link] stored session for {uid} is invalid; removing",
+                  flush=True)
+            USER_ACCOUNTS.pop(key, None)
+            save_user_sessions()
+            continue
+        try:
+            me = await c.get_me()
+            print(f"[link] restored {uid} as {me.first_name} "
+                  f"(@{me.username or '-'}, id {me.id})", flush=True)
+        except Exception as e:
+            print(f"[link] restored {uid} (get_me failed: "
+                  f"{type(e).__name__})", flush=True)
+
+
+class UserSessionOffline(SystemExit):
+    """Raised when the user engine is required but not connected."""
+
+
+async def _finish_login(event, uid: int, client, phone: str) -> None:
+    me = await client.get_me()
+    name = " ".join(x for x in (getattr(me, "first_name", "") or "",
+                                getattr(me, "last_name", "") or "") if x)
+    USER_ACCOUNTS[str(uid)] = {
+        "session": client.session.save(),
+        "phone": phone,
+        "user_id": int(me.id),
+        "username": me.username or "",
+        "name": name,
+        "ts": time.time(),
+    }
+    old = USER_CLIENTS.get(int(uid))
+    if old is not None and old is not client:
+        try:
+            await old.disconnect()
+        except Exception:
+            pass
+    save_user_sessions()
+    USER_CLIENTS[int(uid)] = client
+    LOGIN.pop(uid, None)
+    print(f"[link] {uid} linked own account {me.id} "
+          f"@{me.username or '-'}", flush=True)
+    who = ui.clip(name or str(me.id), 32)
+    link = f" (@{me.username})" if me.username else ""
+    await event.respond(ui.card("✅ **Account linked**", [
+        f"Account: **{who}**{link}",
+        f"User id: `{me.id}`",
+        "Now this chat reads and copies with your account — private channels "
+        "and groups you are a member of will work when you send their links.",
+    ], "`/unlink` removes the linked session."),
+        buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+
+
+async def _begin_login(event, uid: int, phone: str) -> bool:
+    old = LOGIN.get(uid) or {}
+    if old.get("client") is not None:
+        try:
+            await old["client"].disconnect()
+        except Exception:
+            pass
+    phone = re.sub(r"[\s\-()]", "", phone)
+    if not phone.startswith("+"):
+        phone = "+" + phone
+    c = TelegramClient(StringSession(), CFG["api_id"], CFG["api_hash"],
+                       connection_retries=5, retry_delay=2,
+                       request_retries=5, timeout=30)
+    try:
+        await asyncio.wait_for(c.connect(), 30)
+        sent = await asyncio.wait_for(c.send_code_request(phone), 45)
+    except FloodWaitError as e:
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+        await event.respond(f"⏳ Telegram asked to wait {e.seconds}s before "
+                            "sending a code. Try `/link` again later.")
+        return True
+    except PhoneNumberInvalidError:
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+        await event.respond("Telegram says that phone number is invalid. "
+                            "Send it with country code, like `+251912345678`.")
+        return True
+    except Exception as e:
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+        await event.respond(ui.error_card(
+            "Could not send the code", f"{type(e).__name__}: {e}",
+            "Try `/link` again in a moment."))
+        return True
+    LOGIN[uid] = {"step": "code", "client": c, "phone": phone,
+                  "hash": getattr(sent, "phone_code_hash", "")}
+    await event.respond(ui.card("📨 **Login code sent**", [
+        f"Sent to `{ui.clip(phone, 20)}`. Open your Telegram app — the code "
+        "arrives there.",
+        "Send the code here (or `/code 12345`). `/cancel` stops.",
+    ], "The code is used once and your message is deleted when possible."))
+    return True
+
+
+async def _submit_code(event, uid: int, code: str) -> bool:
+    st = LOGIN.get(uid) or {}
+    c = st.get("client")
+    if c is None:
+        LOGIN.pop(uid, None)
+        await event.respond("The login expired. Send `/link` to start again.")
+        return True
+    try:
+        await asyncio.wait_for(
+            c.sign_in(phone=st.get("phone"), code=code,
+                      phone_code_hash=st.get("hash")), 45)
+    except SessionPasswordNeededError:
+        st["step"] = "password"
+        LOGIN[uid] = st
+        await event.respond(ui.card("🔒 **Two-step password**", [
+            "This account has two-step verification on.",
+            "Send the password as the next message (or `/password <pw>`). "
+            "It is used once and deleted when possible.",
+            "`/cancel` stops.",
+        ]))
+        return True
+    except PhoneCodeInvalidError:
+        await event.respond("That code is wrong. Send the code from your "
+                            "Telegram app again, or `/cancel`.")
+        return True
+    except PhoneCodeExpiredError:
+        await drop_user_session(uid, forget=False)
+        await event.respond("The code expired. Send `/link` to try again.")
+        return True
+    except FloodWaitError as e:
+        await event.respond(f"⏳ Telegram asked to wait {e.seconds}s. Try the "
+                            "code again after that.")
+        return True
+    except Exception as e:
+        await event.respond(ui.error_card(
+            "Login failed", f"{type(e).__name__}: {e}",
+            "Send `/link` to start again."))
+        await drop_user_session(uid, forget=False)
+        return True
+    await _finish_login(event, uid, c, st.get("phone") or "")
+    return True
+
+
+async def _submit_password(event, uid: int, pw: str) -> bool:
+    st = LOGIN.get(uid) or {}
+    c = st.get("client")
+    if c is None:
+        LOGIN.pop(uid, None)
+        await event.respond("The login expired. Send `/link` to start again.")
+        return True
+    try:
+        await asyncio.wait_for(c.sign_in(password=pw), 45)
+    except PasswordHashInvalidError:
+        await event.respond("That password is wrong. Send it again, or "
+                            "`/cancel`.")
+        return True
+    except FloodWaitError as e:
+        await event.respond(f"⏳ Telegram asked to wait {e.seconds}s. Try again "
+                            "after that.")
+        return True
+    except Exception as e:
+        await event.respond(ui.error_card(
+            "Login failed", f"{type(e).__name__}: {e}",
+            "Send `/link` to start again."))
+        await drop_user_session(uid, forget=False)
+        return True
+    await _finish_login(event, uid, c, st.get("phone") or "")
+    return True
+
+
+async def login_flow(event, uid: int, text: str) -> bool:
+    """Handle /link, /unlink and the pending phone/code/password steps."""
+    raw = (text or "").strip()
+    cmd = raw.split()[0].lower() if raw.startswith("/") else ""
+    args = raw.split()[1:]
+
+    if cmd == "/cancel" and uid in LOGIN:
+        await drop_user_session(uid, forget=False)
+        await event.respond("Account linking cancelled.")
+        return True
+
+    if cmd == "/link":
+        if uid in _owners():
+            if WORKER is not None:
+                lines = [
+                    "You are the owner: the mirror already uses your main "
+                    "account (`SESSION` in `.env`).",
+                    "Private channels and groups that main account is a member "
+                    "of work without linking.",
+                ]
+            else:
+                lines = [
+                    "You are the owner: your mirror account is `SESSION` in "
+                    "`.env`, and it is offline right now.",
+                    "Reconnect that session; owner linking is not used.",
+                ]
+            await event.respond(ui.card("🔗 **Your account**", lines,
+                                        "Other accounts link their own with "
+                                        "`/link`."))
+            return True
+        if raw.lower().startswith("/link ") and len(args) >= 1:
+            phone = args[0]
+            if _phone_ok(phone):
+                try:
+                    await event.delete()
+                except Exception:
+                    pass
+                return await _begin_login(event, uid, phone)
+            await event.respond("Send the phone in international format, e.g. "
+                                "`+251912345678`.")
+            return True
+        info = linked_info(uid)
+        if info or uid in USER_CLIENTS:
+            name = (info or {}).get("name") or "your account"
+            uname = (info or {}).get("username") or ""
+            await event.respond(ui.card("🔗 **Account linked**", [
+                f"Linked as **{ui.clip(name, 32)}**"
+                + (f" (@{uname})" if uname else ""),
+                "Private channels and groups this account is a member of work "
+                "when you send their links.",
+            ], "`/unlink` removes it · `/link <phone>` replaces it."),
+                buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+            return True
+        old = LOGIN.get(uid) or {}
+        if old.get("client") is not None:
+            try:
+                await old["client"].disconnect()
+            except Exception:
+                pass
+        LOGIN[uid] = {"step": "phone"}
+        await event.respond(ui.card("🔗 **Link your Telegram account**", [
+            "The mirror reads and copies with the linked account. To mirror "
+            "from **your private channels or groups**, link your own account: "
+            "the owner's account cannot see chats it is not in.",
+            "Send your phone number in international format "
+            "(for example `+251912345678`).",
+            "Telegram will send a login code to your Telegram app. "
+            "`/cancel` stops.",
+        ], "Used only for requests from this chat · stored on this server "
+           "only."))
+        return True
+
+    if cmd == "/unlink":
+        if uid in _owners():
+            await event.respond("The owner session is set in `.env` "
+                                "(`SESSION`) and cannot be unlinked here.")
+            return True
+        had = bool(USER_CLIENTS.get(uid) or USER_ACCOUNTS.get(str(uid)))
+        await drop_user_session(uid, forget=True)
+        await event.respond("🔓 Unlinked your account." if had
+                            else "No linked account.")
+        return True
+
+    st = LOGIN.get(uid)
+    if st is None:
+        return False
+    if cmd and cmd not in ("/code", "/password", "/pass"):
+        return False
+    step = st.get("step")
+    if step == "phone":
+        phone = re.sub(r"[\s\-()]", "", raw)
+        if not _phone_ok(phone):
+            await event.respond("That doesn't look like a phone number. Send "
+                                "it like `+251912345678`, or `/cancel`.")
+            return True
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        return await _begin_login(event, uid, phone)
+    if step == "code":
+        code = (args[0] if cmd == "/code" and args else raw).replace(" ", "")
+        if not code.isdigit():
+            await event.respond("Send the login code as digits, or `/cancel`.")
+            return True
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        return await _submit_code(event, uid, code)
+    if step == "password":
+        pw = raw
+        if cmd in ("/password", "/pass") and len(args) >= 1:
+            pw = raw.split(None, 1)[1]
+        if not pw:
+            await event.respond("Send the password, or `/cancel`.")
+            return True
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        return await _submit_password(event, uid, pw)
+    LOGIN.pop(uid, None)
+    return False
+
+
 # --------------------------------------------------------------------- config --
 
 def cfg() -> dict:
@@ -361,18 +805,17 @@ def cfg() -> dict:
 SELF_VALUES = {"", "self", "here", "chat", "this", "@self", "@here", "@chat"}
 
 
-_BOT_CHAT: list = [None]
-
-
 async def resolve_bot_chat(client):
     """The bot's own DM as a user entity, without a username lookup.
 
     A StringSession keeps no entity cache, so after a restart the numeric id
     alone is not enough. GetDialogs is allowed for a user account and is not
-    part of the ResolveUsername flood wait; do it once per process.
+    part of the ResolveUsername flood wait; cache on the client itself so a
+    different linked account never reuses another account's entity.
     """
-    if _BOT_CHAT[0] is not None:
-        return _BOT_CHAT[0]
+    cached = getattr(client, "_sm_bot_chat", None)
+    if cached is not None:
+        return cached
     bid = int(getattr(assistant, "BOT_RELAY_ID", 0) or 0)
     refs = []
     if bid:
@@ -383,7 +826,10 @@ async def resolve_bot_chat(client):
         try:
             ent = await client.get_entity(ref)
             if ent is not None:
-                _BOT_CHAT[0] = ent
+                try:
+                    client._sm_bot_chat = ent
+                except Exception:
+                    pass
                 return ent
         except Exception:
             pass
@@ -391,7 +837,10 @@ async def resolve_bot_chat(client):
         try:
             async for d in client.iter_dialogs(limit=300):
                 if getattr(d.entity, "id", None) == bid:
-                    _BOT_CHAT[0] = d.entity
+                    try:
+                        client._sm_bot_chat = d.entity
+                    except Exception:
+                        pass
                     return d.entity
         except Exception as e:
             print(f"[target] bot chat lookup failed: "
@@ -400,12 +849,12 @@ async def resolve_bot_chat(client):
 
 
 async def resolve_default(client, event):
-    """Default destination: a configured chat, or this chat / the bot chat."""
+    """Default destination: a configured chat, or the requester's bot chat."""
     val = (CFG.get("target") or "").strip()
-    eng = WORKER or client
+    eng = engine(event)
     if val.lower() in SELF_VALUES:
-        if WORKER is not None:
-            ent = await resolve_bot_chat(WORKER)
+        if eng is not None:
+            ent = await resolve_bot_chat(eng)
             if ent is not None:
                 return ent, None
         return await event.get_chat(), None
@@ -421,23 +870,34 @@ async def resolve_default(client, event):
     return await eng.get_entity(val), CFG.get("topic")
 
 
-class UserSessionOffline(SystemExit):
-    """Raised when the user engine is required but not connected."""
-
-
 def engine(event):
-    """Client that reads/copies/sends: the user session when configured.
+    """Client that reads/copies/sends for this requester.
 
-    With TARGET_ENGINE=user the bot session must never stand in for a user
-    session that is down: its access hashes are different, so reads fail with
-    ChannelInvalidError and private chats are invisible anyway. Fail clearly
-    instead of silently switching accounts.
+    A non-owner uses their linked per-user session; without one they are
+    told to /link. The owner keeps using WORKER (SESSION from .env). Falling
+    back to the owner's session for someone else would read the wrong account,
+    fail on their private chats, and leak the destination into the owner's DM.
     """
-    if TARGET_ENGINE == "user" and WORKER is None:
+    uid = int(getattr(event, "sender_id", 0) or 0)
+    if uid and uid not in _owners():
+        own = USER_CLIENTS.get(uid)
+        if own is not None:
+            return own
+        if TARGET_ENGINE != "user":
+            # Bot engine mode keeps working for public chats, but never lends
+            # the owner's user session to someone else.
+            return event.client
+        raise UserSessionOffline(
+            "Link your own Telegram account first: send /link in this chat. "
+            "Then the mirror can read the private channels and groups you are "
+            "a member of and copy as you (one-time; it survives restarts).")
+    if TARGET_ENGINE != "user":
+        return WORKER or event.client
+    if WORKER is None:
         raise UserSessionOffline(
             "Your user session is offline right now, so I cannot read or "
             "mirror that link. Reconnect the account and try again.")
-    return WORKER or event.client
+    return WORKER
 
 
 def env_value(key: str) -> str:
@@ -557,9 +1017,9 @@ def is_allowed(uid: int, allowed: set[int]) -> bool:
 
 def allow_card() -> tuple[str, list]:
     """The owner's access panel: allowed people, pending requests, buttons."""
-    owner = ", ".join(f"`{u}`" for u in sorted(OWNER_IDS)) or "not set"
+    owner = ", ".join(f"`{u}`" for u in sorted(_owners())) or "not set"
     allowed = set(CFG.get("allowed") or set())
-    users = sorted(u for u in allowed if u not in OWNER_IDS)
+    users = sorted(u for u in allowed if u not in _owners())
     pending = sorted(u for u in ALLOW["pending"] if u not in allowed)
     rows = [f"👑 **Owner** · {owner}", ""]
     if users:
@@ -621,7 +1081,7 @@ async def notify_access_request(client, uid: int, name: str) -> None:
     buttons = [[Button.inline("✅ Allow", f"alw:add:{uid}".encode()),
                 Button.inline("🚫 Ignore", f"alw:no:{uid}".encode())],
                [Button.inline("🔐 Access list", b"alw:list")]]
-    for owner in sorted(OWNER_IDS):
+    for owner in sorted(_owners()):
         try:
             await client.send_message(owner, text, buttons=buttons)
         except Exception as e:
@@ -671,7 +1131,7 @@ async def allow_command(event, uid: int, text: str) -> None:
                 "with `/allow add`."))
             return
         if sub in ("remove", "rm", "del", "deny"):
-            if target in OWNER_IDS:
+            if target in _owners():
                 await event.respond(ui.error_card(
                     "Owner stays allowed", f"`{target}`",
                     "The owner can never be removed."))
@@ -930,6 +1390,8 @@ CMD_DESC = {
     "help": "how the bot works",
     "menu": "the main menu",
     "allow": "who may use this bot: add or remove people",
+    "link": "link your own account for your private channels",
+    "unlink": "remove your linked account",
 }
 
 CMD_GROUPS = [
@@ -978,6 +1440,7 @@ CMD_GROUPS = [
         ("🧾", "Jobs", "jobs"),
         ("⚙️", "Settings", "settings"),
         ("🔐", "Access", "allow"),
+        ("🔗", "Link account", "link"),
         ("⚡", "Mirror", "mirror"),
         ("✖️", "Cancel", "cancel"),
         ("🔄", "Reset chat", "reset"),
@@ -1290,6 +1753,30 @@ async def run_command_button(event, name: str) -> None:
         card, buttons = allow_card()
         await safe_edit(event, card, buttons=buttons)
         return
+    if name == "link":
+        info = linked_info(uid)
+        if uid in _owners():
+            lines = ["👑 You are the owner — your main account (`SESSION`) is "
+                     "already the mirror engine.",
+                     "Private channels it is a member of work without linking."]
+        elif uid in USER_CLIENTS or info:
+            name_txt = (info or {}).get("name") or "your account"
+            uname = (info or {}).get("username") or ""
+            lines = [f"✅ Linked as **{ui.clip(name_txt, 32)}**"
+                     + (f" (@{uname})" if uname else ""),
+                     "Private channels and groups this account is in work "
+                     "when you send their links."]
+        else:
+            lines = ["🔗 No account linked yet.",
+                     "Send `/link` in this chat to link your own Telegram "
+                     "account, so links to private channels **you** are a "
+                     "member of can be mirrored.",
+                     "Codes and passwords are used once and deleted when "
+                     "possible."]
+        await safe_edit(event, ui.card("🔗 **Account linking**", lines,
+                                       "Commands: `/link` · `/unlink`"),
+                        buttons=back)
+        return
     if name == "discover":
         await event.answer("Scanning now…")
         asyncio.create_task(assistant.discover_report(
@@ -1378,7 +1865,7 @@ def parse_any_link(text: str) -> dict | None:
 
 async def check_job(st: dict) -> dict:
     """Re-read source and destination and compare by content (read-only)."""
-    client = WORKER
+    client = client_for_uid(int(st.get("uid") or 0))
     if client is None:
         raise RuntimeError("link a user session to verify private chats")
     source = await resolve(client, st["start"], False)
@@ -1409,6 +1896,7 @@ async def check_job(st: dict) -> dict:
 
 async def deliver_verify(client, chat_id: int, st: dict) -> None:
     """Run check_job in the background and report in the requester's DM."""
+    st.setdefault("uid", chat_id)
     row = {"chat": chat_id}
     try:
         note = await client.send_message(chat_id, "🔎 **Checking…** reading the "
@@ -1418,7 +1906,7 @@ async def deliver_verify(client, chat_id: int, st: dict) -> None:
         return
     try:
         data = await check_job(st)
-    except Exception as e:
+    except (SystemExit, Exception) as e:
         await note.edit(ui.error_card("Verify failed",
                                       f"{type(e).__name__}: {e}",
                                       "This check needs the linked user session."))
@@ -1700,7 +2188,7 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
                             "Send the same range again to fill the gaps.")
             await status(ui.done_card(False, info),
                          ui.kb_done(False, url, can_continue=True))
-    except Exception as e:
+    except (SystemExit, Exception) as e:
         print(f"[job] {type(e).__name__}: {e}", flush=True)
         try:
             await status(ui.error_card("Job failed", f"{type(e).__name__}: {e}",
@@ -1741,9 +2229,13 @@ async def quick_start(event, links, target_text=None):
         m = await client.get_messages(entity, ids=first["msg"])
         info = f" ({kind_of(m)} · {human(media_size(m))})" if m else ""
     except SystemExit as e:
+        print(f"[mirror] {event.sender_id} cannot resolve "
+              f"{first.get('chat')!r}: {str(e).splitlines()[0]}", flush=True)
         await event.respond(f"⚠️ {e}")
         return
     except Exception as e:
+        print(f"[mirror] {event.sender_id} cannot read "
+              f"{first.get('chat')!r}: {type(e).__name__}: {e}", flush=True)
         await event.respond(f"⚠️ Cannot read that message: {type(e).__name__}: {e}")
         return
 
@@ -1800,7 +2292,7 @@ async def quick_start(event, links, target_text=None):
 
     try:
         target, dtopic = await resolve_default(event.client, event)
-    except Exception:
+    except (SystemExit, Exception):
         await event.respond(f"📥 Range {st['range_info']}")
         await ask_target(event)
         return
@@ -1886,6 +2378,11 @@ async def ask_target(event):
 
 async def handle_target_text(event, text):
     st = SESSIONS[event.sender_id]
+    try:
+        client = engine(event)
+    except SystemExit as e:
+        await event.respond(f"⚠️ {e}")
+        return
     if text.strip().lower() in {"saved", "me", "myself"}:
         try:
             target = await engine(event).get_entity("me")
@@ -1903,7 +2400,7 @@ async def handle_target_text(event, text):
     if text.strip().lower() in {"skip", "default", "-", "none", "same", "here"}:
         try:
             target, dtopic = await resolve_default(client, event)
-        except Exception as e:
+        except (SystemExit, Exception) as e:
             await event.respond(f"⚠️ Default destination failed: {type(e).__name__}: {e}")
             return
         st["target"] = target
@@ -2134,11 +2631,25 @@ async def run_job(client, st, status):
     def _t(msg):
         print(f"[job] {time.time():.1f} {msg}", flush=True)
     botc = client                      # the daemon client is the bot account
-    if TARGET_ENGINE == "user" and WORKER is None:
-        raise RuntimeError(
-            "Your user session went offline, so the copy cannot start. "
-            "Reconnect the account and send the link again.")
-    client = WORKER or client
+    uid = int(st.get("uid") or 0)
+    if uid and uid not in _owners():
+        own = USER_CLIENTS.get(uid)
+        if own is not None:
+            client = own
+        elif TARGET_ENGINE == "user":
+            raise RuntimeError(
+                "This job's linked account is no longer available. Send "
+                "`/link` again, then resend the link.")
+        else:
+            client = botc
+    elif TARGET_ENGINE == "user":
+        if WORKER is None:
+            raise RuntimeError(
+                "Your user session went offline, so the copy cannot start. "
+                "Reconnect the account and send the link again.")
+        client = WORKER
+    else:
+        client = WORKER or botc
     args = make_args(st["topic"])
     _t("opening source")
     source = await net(resolve(client, st["start"], False), "open the source")
@@ -2818,8 +3329,16 @@ def main() -> None:
         if getattr(event.message, "fwd_from", None):
             return  # relay traffic from the feed, not a command
         text = (event.raw_text or "").strip()
+        lstate = LOGIN.get(uid) or {}
+        shown = text[:110]
+        if lstate.get("step") in ("phone", "code", "password"):
+            shown = f"<{lstate['step']} input>"
+        elif text.lower().startswith(("/password ", "/pass ")):
+            shown = "/password <hidden>"
+        elif text.lower().startswith("/link "):
+            shown = "/link <hidden>"
         print(f"[{dt.datetime.now():%H:%M:%S}] in {uid} chat={event.chat_id} "
-              f"msg={mid}: {text[:110]!r} "
+              f"msg={mid}: {shown!r} "
               f"step={SESSIONS.get(uid, {}).get('step', '-')}", flush=True)
         if not is_allowed(uid, CFG["allowed"]):
             name = ""
@@ -2844,7 +3363,12 @@ def main() -> None:
 
         # A post the mirror put into this chat is not a command. Never answer
         # it, or self-mirroring starts a reply loop.
-        if is_mirror_echo(mid, text, BUSY):
+        busy_uid = next(iter(RUNNING), None)
+        if is_mirror_echo(mid, text, BUSY and (busy_uid is None or busy_uid == uid)):
+            return
+
+        # Own-account linking for mirroring private channels (/link, code, …)
+        if await login_flow(event, uid, text):
             return
 
         if assistant.claims_text(uid, text):
@@ -2948,7 +3472,9 @@ def main() -> None:
             await show_settings(event)
             return
         if BUSY:
-            if WORKER is not None and not text.startswith("/"):
+            busy_uid = next(iter(RUNNING), None)
+            if (WORKER is not None and not text.startswith("/")
+                    and (busy_uid is None or uid == busy_uid)):
                 return  # mirrored text landing in this chat, not a command
             await event.respond("A job is running right now. Wait for it to finish.")
             return
@@ -3119,7 +3645,7 @@ def main() -> None:
                 await event.answer(f"Allowed {target}")
             elif action == "rm" and arg.isdigit():
                 target = int(arg)
-                if target in OWNER_IDS:
+                if target in _owners():
                     await event.answer("The owner can never be removed",
                                        alert=True)
                     return
@@ -3322,7 +3848,11 @@ def main() -> None:
             if not cache or not cache["res"]["surplus"]:
                 await event.answer("Nothing to remove", alert=True)
                 return
-            sc = WORKER or event.client
+            sc = client_for_uid(uid, fallback=event.client)
+            if sc is None:
+                await event.answer("Link your account with /link first",
+                                   alert=True)
+                return
             ids = [cache["dst"][j].id for j in cache["res"]["surplus"]]
             await event.answer(f"Removing {len(ids)} duplicates…")
             removed = 0
@@ -3376,7 +3906,7 @@ def main() -> None:
         if data == "tgt:default":
             try:
                 target, dtopic = await resolve_default(event.client, event)
-            except Exception as e:
+            except (SystemExit, Exception) as e:
                 await event.answer(f"Cannot open the default destination: {e}", alert=True)
                 return
             st.update(target=target,
@@ -3460,7 +3990,12 @@ def main() -> None:
                   flush=True)
             asyncio.create_task(watch_session())
         try:
-            assistant.register(client, lambda: WORKER, sorted(OWNER_IDS))
+            await restore_user_sessions()
+        except Exception as e:
+            print(f"[link] restore error: {type(e).__name__}: {e}",
+                  flush=True)
+        try:
+            assistant.register(client, lambda: WORKER, sorted(_owners()))
         except Exception as e:
             print(f"[ai] register failed: {type(e).__name__}: {e}", flush=True)
         try:
@@ -3477,7 +4012,7 @@ def main() -> None:
                   flush=True)
         print(f"Bot @{me.username} is listening.")
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
-        print(f"Owner: {sorted(OWNER_IDS) or '(none)'} · allowlist: {len(ALLOW['users'])} added", flush=True)
+        print(f"Owner: {sorted(_owners()) or '(none)'} · allowlist: {len(ALLOW['users'])} added", flush=True)
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
         asyncio.create_task(watchdog())
         asyncio.create_task(inbox_recovery())

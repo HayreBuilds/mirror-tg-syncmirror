@@ -10,6 +10,8 @@ bot_ui_seen.json
 bot_ui_settings.json
 allowlist.json
 allowlist.json.tmp
+user_sessions.json
+user_sessions.json.tmp
 cache/
 backups/
 .DS_Store

@@ -828,10 +828,17 @@ async def test_engine_guard() -> None:
               raised is not None and "offline" in raised.lower(),
               raised or "no error")
 
-        ev = FakeEvent("https://t.me/LearnPython3/398", uid=999004)
+        ev = FakeEvent("https://t.me/LearnPython3/398")
         await B.handle_start_link(ev, ev.raw_text)
         check("a link read reports the offline session, not a bad channel",
               "offline" in (ev.text or "").lower()
+              and "ChannelInvalid" not in (ev.text or ""),
+              ev.text or "no text")
+
+        ev = FakeEvent("https://t.me/LearnPython3/398", uid=999004)
+        await B.handle_start_link(ev, ev.raw_text)
+        check("an unlinked user's link read asks to /link, not a bad channel",
+              "link your own" in (ev.text or "").lower()
               and "ChannelInvalid" not in (ev.text or ""),
               ev.text or "no text")
 
@@ -1481,6 +1488,85 @@ async def test_access() -> None:
             pass
 
 
+async def test_link_engine() -> None:
+    """Each linked user gets their own engine; others are told to /link."""
+    print("\n\033[1mper-user engine\033[0m")
+    old_owners = set(B.OWNER_IDS)
+    old_clients = dict(B.USER_CLIENTS)
+    old_worker, old_accounts, old_login = B.WORKER, B.USER_ACCOUNTS, B.LOGIN
+    old_engine = B.TARGET_ENGINE
+    try:
+        B.TARGET_ENGINE = "user"
+        B.OWNER_IDS = {111}
+        B.USER_CLIENTS = {}
+        B.USER_ACCOUNTS = {}
+        B.LOGIN = {}
+        B.WORKER = object()
+
+        ev = FakeEvent(uid=222)
+        ev.client = object()
+        try:
+            B.engine(ev)
+            msg = ""
+        except SystemExit as e:
+            msg = str(e)
+        check("unlinked non-owner is asked to /link", "Link your own" in msg)
+
+        own = object()
+        B.USER_CLIENTS[222] = own
+        check("linked user gets own session as engine", B.engine(ev) is own)
+        check("client_for_uid prefers own session",
+              B.client_for_uid(222) is own)
+        B.USER_CLIENTS = {}
+        ev = FakeEvent(uid=222)
+        check("owner keeps WORKER", B.engine(FakeEvent(uid=111)) is B.WORKER)
+        check("unlinked non-owner has no fallback engine client",
+              B.client_for_uid(333) is None)
+        B.USER_CLIENTS[111] = object()
+        check("owner still keeps WORKER over any stored session",
+              B.engine(FakeEvent(uid=111)) is B.WORKER)
+        B.USER_CLIENTS = {}
+        ev = FakeEvent(uid=111)
+        await B.login_flow(ev, 111, "/link")
+        check("owner /link stays on the main session",
+              111 not in B.LOGIN and "owner" in (ev.text or "").lower())
+        B.USER_CLIENTS[222] = own
+        check("phone validation",
+              B._phone_ok("+251912345678") and not B._phone_ok("hello"))
+
+        B.USER_CLIENTS = {}
+        ev = FakeEvent(uid=222)
+        await B.login_flow(ev, 222, "/link")
+        check("non-owner /link asks for phone",
+              222 in B.LOGIN and B.LOGIN[222].get("step") == "phone"
+              and "phone" in (ev.text or "").lower())
+        B.USER_CLIENTS[222] = own
+        ev = FakeEvent(uid=222)
+        await B.login_flow(ev, 222, "/link")
+        check("linked user /link without phone shows status",
+              "linked as" in (ev.text or "").lower())
+        B.LOGIN = {}
+        ev = FakeEvent(uid=222)
+        await B.login_flow(ev, 222, "/unlink")
+        check("/unlink clears a linked account",
+              222 not in B.USER_CLIENTS)
+
+        B.WORKER = None
+        try:
+            B.engine(FakeEvent(uid=111))
+            msg = ""
+        except SystemExit as e:
+            msg = str(e)
+        check("owner with offline session fails clearly",
+              "offline" in msg.lower())
+    finally:
+        B.OWNER_IDS = old_owners
+        B.USER_CLIENTS = old_clients
+        B.WORKER, B.USER_ACCOUNTS, B.LOGIN = (
+            old_worker, old_accounts, old_login)
+        B.TARGET_ENGINE = old_engine
+
+
 async def test_mirror_echo() -> None:
     """Mirror posts landing in the bot's own DM must never be answered."""
     B.MIRROR_POSTED.clear()
@@ -1529,6 +1615,7 @@ async def main() -> int:
     await test_smart_plan()
     await test_feed_separation()
     await test_access()
+    await test_link_engine()
     await test_mirror_echo()
     if args.rag:
         await test_rag()
