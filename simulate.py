@@ -1610,7 +1610,9 @@ async def test_link_engine() -> None:
                   and "Link account" in page_html)
             tok_text, _ = B._qr_card(qr, 222, "tok1")
             check("QR card points to the PC password page",
-                  "/link/tok1" in tok_text)
+                  "http://127.0.0.1:" in tok_text)
+            check("web password state carries Telegram hint",
+                  B._web_state("tok1").get("hint") == "")
             B._web_release(222, done=True)
             check("web token moves to done state",
                   "tok1" not in B.LINK_WEB and "tok1" in B.LINK_DONE)

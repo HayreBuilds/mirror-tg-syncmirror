@@ -37,6 +37,7 @@ from telethon import Button, TelegramClient, events, utils
 from telethon.errors import (
     FloodWaitError, MessageNotModifiedError, PasswordHashInvalidError,
     SessionPasswordNeededError)
+from telethon.tl.functions.account import GetPasswordRequest
 from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
@@ -511,7 +512,10 @@ def _web_state(token: str) -> dict:
         return {"alive": False, "step": "expired"}
     st = LOGIN.get(uid)
     if token in LINK_WEB and st and st.get("web_token") == token:
-        return {"alive": True, "step": st.get("step", "qr")}
+        out = {"alive": True, "step": st.get("step", "qr")}
+        if out["step"] == "password":
+            out["hint"] = st.get("hint") or ""
+        return out
     info = linked_info(uid) or {}
     if token in LINK_DONE or info or uid in USER_CLIENTS:
         return {"alive": True, "step": "done",
@@ -548,6 +552,7 @@ LINK_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <div id="pwbox" hidden>
  <h2>Two-step verification</h2>
  <p>Login approved. Enter your Telegram two-step password:</p>
+ <p id="hint" class="muted"></p>
  <form id="pwform" autocomplete="off">
   <input id="pw" type="password" autocomplete="off" autocapitalize="off"
          autocorrect="off" spellcheck="false" placeholder="Password">
@@ -567,6 +572,7 @@ const form = document.getElementById("pwform");
 const pw = document.getElementById("pw");
 const show = document.getElementById("show");
 const send = document.getElementById("pwsend");
+const hint = document.getElementById("hint");
 const msg = document.getElementById("msg");
 let last = "";
 show.addEventListener("change", () => {
@@ -607,6 +613,7 @@ async function refresh() {
       qr.src = "qr.png?t=" + Date.now();
       if (last !== "qr") msg.textContent = "";
     } else if (step === "password") {
+      hint.textContent = s.hint ? "Password hint: " + s.hint : "";
       if (last !== "password") {
         msg.textContent = "";
         msg.className = "";
@@ -659,6 +666,23 @@ class LinkWebHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         token, rest = self._token()
+        path = urllib.parse.urlparse(self.path).path
+        if not token and path in ("/", "/link", "/link/"):
+            active = [t for t, u in reversed(list(LINK_WEB.items()))
+                      if (LOGIN.get(u) or {}).get("web_token") == t]
+            if active:
+                self.send_response(302)
+                self.send_header("Location", f"/link/{active[0]}")
+                self.send_header("Cache-Control", "no-store, max-age=0")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send(200, "<!doctype html><meta charset='utf-8'>"
+                       "<body style='background:#17212b;color:#e6e6e6;"
+                       "font-family:system-ui;padding:32px'>No active login. "
+                       "Send /link in the bot chat first.</body>",
+                       "text/html; charset=utf-8")
+            return
         if not token:
             self._send(404, "not found", "text/plain")
             return
@@ -895,9 +919,9 @@ def _qr_card(qr, uid: int = 0, token: str = "") -> tuple[str, list]:
     ]
     if token:
         lines.append(
-            f"On this computer, open `{_web_url(token)}` — same QR, then a "
-            "masked password box right after you scan (no keyboard "
-            "autocorrect).")
+            f"On this computer, open `http://127.0.0.1:{LINK_WEB_PORT}/` — "
+            "same QR, then a masked password box right after you scan (no "
+            "keyboard autocorrect).")
     lines += [
         "Or tap **Approve login in Telegram** on the phone instead of "
         "scanning. No phone number or code is needed.",
@@ -1033,6 +1057,14 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                 st["step"] = "password"
                 st["task"] = None
                 _qr_cleanup(uid)
+                hint = ""
+                try:
+                    pwd_state = await asyncio.wait_for(
+                        client(GetPasswordRequest()), 20)
+                    hint = (getattr(pwd_state, "hint", "") or "").strip()
+                except Exception:
+                    pass
+                st["hint"] = hint
                 lines = [
                     "Your login was approved, but this account has two-step "
                     "verification on.",
@@ -1041,10 +1073,12 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                     "it exactly — phone keyboards often capitalize the first "
                     "letter.",
                 ]
+                if hint:
+                    lines.append(f"Password hint from Telegram: {hint}")
                 if st.get("web_token"):
                     lines.append(
                         f"Or enter it on the PC page `"
-                        f"{_web_url(st['web_token'])}` — masked box, no "
+                        f"http://127.0.0.1:{LINK_WEB_PORT}/` — masked box, no "
                         "autocorrect.")
                 lines.append("`/cancel` stops.")
                 try:
@@ -1087,10 +1121,13 @@ async def _verify_password(uid: int, pw: str, event=None) -> tuple[str, str]:
     try:
         await asyncio.wait_for(c.sign_in(password=pw), 45)
     except PasswordHashInvalidError:
-        print(f"[link] {uid} password rejected (chars={len(pw)})", flush=True)
-        return "bad", ("Telegram rejected that password. Type it exactly — "
-                       "phone keyboards often capitalize the first letter. "
-                       "Try again (or use the PC link page), or `/cancel`.")
+        print(f"[link] {uid} password rejected (chars={len(pw)}, "
+              f"source={'web' if event is None else 'chat'})", flush=True)
+        return "bad", (f"Telegram rejected that password ({len(pw)} "
+                       "characters received). Type it exactly — check "
+                       "capitalization/spaces; phone keyboards often "
+                       "capitalize the first letter. Try again, use the PC "
+                       "link page, or `/cancel`.")
     except FloodWaitError as e:
         return "wait", (f"⏳ Telegram asked to wait {e.seconds}s. Try again "
                         "after that.")
@@ -1193,6 +1230,11 @@ async def login_flow(event, uid: int, text: str) -> bool:
             return True
         return False
     if step == "password":
+        if not cmd and extract_links(raw_in):
+            await event.respond("Login is waiting for your two-step password, "
+                                "not links. Send the password, use the PC page, "
+                                "or `/cancel`.")
+            return True
         if cmd in ("/password", "/pass") and len(args) >= 1:
             pw = raw_in.strip().split(None, 1)[1]
         else:
