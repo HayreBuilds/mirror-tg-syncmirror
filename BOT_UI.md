@@ -86,13 +86,20 @@ groups **they** are a member of work:
 2. scan the **QR code** in that message with your phone: Telegram → Settings
    → Devices → Link Desktop Device (or tap **✅ Approve login in Telegram**
    and approve the request instead). The QR refreshes automatically.
-   On the computer you can also open `qr_link_<your id>.html` from the bot
-   folder — it shows the same QR and refreshes it every 2 seconds.
-3. if your account has two-step verification, send the password when asked
+   On the computer you can also open the link shown in the message
+   (`http://127.0.0.1:8767/link/<token>`) or `qr_link_<your id>.html` — they
+   show the same QR and refresh it automatically.
+3. if your account has two-step verification, enter the password:
+   * **on the phone**: send it as the next chat message (exact text, spaces
+     preserved) or `/password <pw>`; the message is deleted when possible
+   * **on the PC**: use the masked password box on the local link page
+     (`no autocorrect / no autocapitalize`, with a show-password toggle) —
+     best if your phone keyboard auto-capitalizes the first letter
 
 Telegram blocks login codes typed into a chat ("code was previously shared"),
 so linking uses Telegram's own QR / one-tap approval flow instead of codes.
-The QR image and page are deleted as soon as the login ends.
+The QR image, page and link token are deleted/expired as soon as the login
+ends.
 
 After that, requests from your chat read, copy, verify and delete with your
 linked account; the default destination is your own bot DM, and the owner's

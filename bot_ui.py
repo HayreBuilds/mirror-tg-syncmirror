@@ -21,11 +21,14 @@ import faulthandler
 import json
 import os
 import re
+import secrets
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -362,6 +365,9 @@ UPD_OFFSET: int | None = None  # Bot API getUpdates offset
 USER_SESSIONS_FILE = HERE / "user_sessions.json"
 USER_CLIENTS: dict[int, TelegramClient] = {}
 LOGIN: dict[int, dict] = {}
+LINK_WEB: dict[str, int] = {}        # web login token -> allowed uid
+LINK_LOOP: asyncio.AbstractEventLoop | None = None
+LINK_WEB_PORT = int(os.environ.get("LINK_WEB_PORT", "8767"))
 
 
 def load_user_sessions() -> dict:
@@ -480,11 +486,269 @@ def _qr_png(uid: int, url: str) -> Path:
     return png
 
 
+LINK_DONE: dict[str, int] = {}
+
+
+def _web_url(token: str) -> str:
+    return f"http://127.0.0.1:{LINK_WEB_PORT}/link/{token}"
+
+
+def _web_release(uid: int, done: bool = False) -> None:
+    uid = int(uid or 0)
+    for tok, u in list(LINK_WEB.items()):
+        if u != uid:
+            continue
+        LINK_WEB.pop(tok, None)
+        if done:
+            LINK_DONE[tok] = uid
+    while len(LINK_DONE) > 20:
+        LINK_DONE.pop(next(iter(LINK_DONE)), None)
+
+
+def _web_state(token: str) -> dict:
+    uid = LINK_WEB.get(token) or LINK_DONE.get(token)
+    if not uid:
+        return {"alive": False, "step": "expired"}
+    st = LOGIN.get(uid)
+    if token in LINK_WEB and st and st.get("web_token") == token:
+        return {"alive": True, "step": st.get("step", "qr")}
+    info = linked_info(uid) or {}
+    if token in LINK_DONE or info or uid in USER_CLIENTS:
+        return {"alive": True, "step": "done",
+                "name": info.get("name") or "",
+                "username": info.get("username") or ""}
+    return {"alive": False, "step": "expired"}
+
+
+LINK_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link your Telegram account</title>
+<style>
+ body{background:#17212b;color:#e6e6e6;font-family:system-ui,sans-serif;
+      display:flex;flex-direction:column;align-items:center;padding:32px}
+ h1{font-size:22px}h2{font-size:18px}
+ #qrbox,#pwbox{display:flex;flex-direction:column;align-items:center}
+ img{width:320px;height:320px;background:#fff;padding:12px;border-radius:12px}
+ p{max-width:440px;text-align:center;line-height:1.55}
+ input[type=password],input[type=text]{font-size:20px;padding:10px 12px;
+      border-radius:8px;border:1px solid #2b5278;background:#0e1621;
+      color:#fff;width:280px;text-align:center}
+ button{margin-top:14px;font-size:18px;padding:10px 22px;border-radius:8px;
+      border:0;background:#2b5278;color:#fff;cursor:pointer}
+ button:disabled{opacity:.5}
+ label.show{font-size:14px;color:#8b9bb0;margin-top:8px}
+ .err{color:#ff8a8a}.ok{color:#7ee787}.muted{color:#8b9bb0;font-size:13px}
+</style></head><body>
+<h1>Link your Telegram account</h1>
+<div id="qrbox" hidden>
+ <img id="qr" alt="Telegram login QR">
+ <p>On your phone: Telegram &rarr; <b>Settings</b> &rarr; <b>Devices</b> &rarr;
+ <b>Link Desktop Device</b>, then scan this QR code.</p>
+</div>
+<div id="pwbox" hidden>
+ <h2>Two-step verification</h2>
+ <p>Login approved. Enter your Telegram two-step password:</p>
+ <form id="pwform" autocomplete="off">
+  <input id="pw" type="password" autocomplete="off" autocapitalize="off"
+         autocorrect="off" spellcheck="false" placeholder="Password">
+  <label class="show"><input type="checkbox" id="show"> Show password</label>
+  <button type="submit" id="pwsend">Link account</button>
+ </form>
+</div>
+<p id="msg"></p>
+<p class="muted">Keep this page open — the QR refreshes automatically.
+The password is only sent to the bot on this computer.</p>
+<script>
+const token = "__TOKEN__";
+const qrbox = document.getElementById("qrbox");
+const pwbox = document.getElementById("pwbox");
+const qr = document.getElementById("qr");
+const form = document.getElementById("pwform");
+const pw = document.getElementById("pw");
+const show = document.getElementById("show");
+const send = document.getElementById("pwsend");
+const msg = document.getElementById("msg");
+let last = "";
+show.addEventListener("change", () => {
+  pw.type = show.checked ? "text" : "password";
+});
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!pw.value) { msg.textContent = "Enter your password."; return; }
+  send.disabled = true;
+  try {
+    const r = await fetch("password", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({password: pw.value})});
+    const d = await r.json();
+    msg.textContent = d.message || "";
+    if (d.ok) {
+      pw.value = "";
+      pwbox.hidden = true;
+      msg.className = "ok";
+    } else {
+      msg.className = "err";
+      pw.select();
+    }
+  } catch (err) {
+    msg.textContent = "Request failed: " + err;
+    msg.className = "err";
+  }
+  send.disabled = false;
+});
+async function refresh() {
+  try {
+    const r = await fetch("state", {cache: "no-store"});
+    const s = await r.json();
+    const step = s.step;
+    qrbox.hidden = step !== "qr";
+    pwbox.hidden = step !== "password";
+    if (step === "qr") {
+      qr.src = "qr.png?t=" + Date.now();
+      if (last !== "qr") msg.textContent = "";
+    } else if (step === "password") {
+      if (last !== "password") {
+        msg.textContent = "";
+        msg.className = "";
+        setTimeout(() => { try { pw.focus(); } catch (e) {} }, 50);
+      }
+    } else if (step === "done") {
+      msg.className = "ok";
+      msg.textContent = "Account linked" +
+        (s.name ? " as " + s.name : "") +
+        (s.username ? " (@" + s.username + ")" : "") +
+        ". You can close this page.";
+    } else {
+      msg.className = "err";
+      msg.textContent = "This login expired. Send /link in the bot chat to start again.";
+    }
+    last = step;
+  } catch (e) {}
+}
+setInterval(refresh, 1200);
+refresh();
+</script></body></html>"""
+
+
+def _link_page(token: str) -> str:
+    return LINK_PAGE.replace("__TOKEN__", json.dumps(token)[1:-1])
+
+
+class LinkWebHandler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code: int, body, ctype: str) -> None:
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except BrokenPipeError:
+            pass
+
+    def _token(self) -> tuple[str, list[str]]:
+        parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
+        if len(parts) >= 2 and parts[0] == "link":
+            return parts[1], parts[2:]
+        return "", []
+
+    def do_GET(self):
+        token, rest = self._token()
+        if not token:
+            self._send(404, "not found", "text/plain")
+            return
+        if not rest:
+            self._send(200, _link_page(token), "text/html; charset=utf-8")
+            return
+        if rest == ["state"]:
+            self._send(200, json.dumps(_web_state(token)),
+                       "application/json")
+            return
+        if rest == ["qr.png"]:
+            uid = LINK_WEB.get(token)
+            state = _web_state(token)
+            if not uid or state.get("step") != "qr":
+                self._send(404, "no qr", "text/plain")
+                return
+            try:
+                data = _qr_paths(uid)[0].read_bytes()
+            except Exception:
+                self._send(404, "no qr", "text/plain")
+                return
+            self._send(200, data, "image/png")
+            return
+        self._send(404, "not found", "text/plain")
+
+    def do_POST(self):
+        token, rest = self._token()
+        if not token or rest != ["password"]:
+            self._send(404, "not found", "text/plain")
+            return
+        uid = LINK_WEB.get(token)
+        state = _web_state(token)
+        if not uid or state.get("step") != "password":
+            self._send(200, json.dumps({
+                "ok": False,
+                "message": "Login is not waiting for a password."}),
+                "application/json")
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(n, 4096)).decode("utf-8", "replace")
+            body = json.loads(raw or "{}")
+            pw = str(body.get("password") or "")
+        except Exception:
+            self._send(400, json.dumps({"ok": False, "message": "Bad request"}),
+                       "application/json")
+            return
+        if not pw:
+            self._send(200, json.dumps({
+                "ok": False, "message": "Enter your password."}),
+                "application/json")
+            return
+        if LINK_LOOP is None:
+            self._send(200, json.dumps({
+                "ok": False, "message": "Bot is still starting."}),
+                "application/json")
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                _verify_password(uid, pw), LINK_LOOP)
+            status, message = fut.result(timeout=90)
+        except Exception as e:
+            status, message = "error", f"{type(e).__name__}: {e}"
+        self._send(200, json.dumps({
+            "ok": status == "ok", "status": status,
+            "message": message}), "application/json")
+
+
+def start_link_web() -> None:
+    if LINK_WEB_PORT <= 0:
+        return
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", LINK_WEB_PORT),
+                                  LinkWebHandler)
+    except OSError as e:
+        print(f"[link] local link page disabled: {type(e).__name__}: {e}",
+              flush=True)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True,
+                     name="link-web").start()
+    print(f"[link] local link page on http://127.0.0.1:{LINK_WEB_PORT}/ "
+          "(opened from the /link message)", flush=True)
+
+
 async def _close_login(uid: int) -> None:
     """Drop a pending login (QR watcher, client and password state)."""
     uid = int(uid or 0)
     st = LOGIN.pop(uid, None) or {}
     _qr_cleanup(uid)
+    _web_release(uid)
     task = st.get("task")
     if (task is not None and task is not asyncio.current_task()
             and not task.done()):
@@ -598,6 +862,7 @@ async def _finish_login(event, uid: int, client, phone: str = "",
     USER_CLIENTS[int(uid)] = client
     LOGIN.pop(uid, None)
     _qr_cleanup(uid)
+    _web_release(uid, done=True)
     print(f"[link] {uid} linked own account {me.id} "
           f"@{me.username or '-'}", flush=True)
     who = ui.clip(name or str(me.id), 32)
@@ -619,20 +884,29 @@ async def _finish_login(event, uid: int, client, phone: str = "",
         await event.respond(text, buttons=buttons)
 
 
-def _qr_card(qr, uid: int = 0) -> tuple[str, list]:
+def _qr_card(qr, uid: int = 0, token: str = "") -> tuple[str, list]:
     page = _qr_paths(uid)[1]
+    lines = [
+        "**Scan the QR code above** with the phone where your account is "
+        "logged in: Telegram → **Settings** → **Devices** → **Link "
+        "Desktop Device**.",
+        f"On this computer you can also open `{page}` in a browser — it "
+        "refreshes the code every 2 seconds.",
+    ]
+    if token:
+        lines.append(
+            f"On this computer, open `{_web_url(token)}` — same QR, then a "
+            "masked password box right after you scan (no keyboard "
+            "autocorrect).")
+    lines += [
+        "Or tap **Approve login in Telegram** on the phone instead of "
+        "scanning. No phone number or code is needed.",
+        "The QR refreshes automatically. `/cancel` stops.",
+    ]
     return (
-        ui.card("🔗 **Link your Telegram account**", [
-            "**Scan the QR code above** with the phone where your account is "
-            "logged in: Telegram → **Settings** → **Devices** → **Link "
-            "Desktop Device**.",
-            f"On this computer you can also open `{page}` in a browser — it "
-            "refreshes the code every 2 seconds.",
-            "Or tap **Approve login in Telegram** on the phone instead of "
-            "scanning. No phone number or code is needed.",
-            "The QR refreshes automatically. `/cancel` stops.",
-        ], "Used only for requests from this chat · stored on this server "
-           "only."),
+        ui.card("🔗 **Link your Telegram account**", lines,
+                "Used only for requests from this chat · stored on this "
+                "server only."),
         [[Button.url("✅ Approve login in Telegram", qr.url)]],
     )
 
@@ -663,12 +937,14 @@ async def _begin_qr_login(event, uid: int) -> bool:
             "Could not start linking", f"{type(e).__name__}: {e}",
             "Try `/link` again in a moment."))
         return True
+    token = secrets.token_urlsafe(16)
+    LINK_WEB[token] = int(uid)
     photo = None
     try:
         photo = str(_qr_png(uid, qr.url))
     except Exception as e:
         print(f"[link] QR image failed: {type(e).__name__}", flush=True)
-    text, buttons = _qr_card(qr, uid)
+    text, buttons = _qr_card(qr, uid, token)
     try:
         if photo:
             card = await event.respond(text, buttons=buttons, file=photo)
@@ -676,9 +952,18 @@ async def _begin_qr_login(event, uid: int) -> bool:
             card = await event.respond(text, buttons=buttons)
     except Exception as e:
         print(f"[link] QR send failed: {type(e).__name__}", flush=True)
-        card = await event.respond(text, buttons=buttons)
+        try:
+            card = await event.respond(text, buttons=buttons)
+        except Exception:
+            _web_release(uid)
+            _qr_cleanup(uid)
+            try:
+                await c.disconnect()
+            except Exception:
+                pass
+            raise
     LOGIN[uid] = {"step": "qr", "client": c, "qr": qr, "card": card,
-                  "photo": photo}
+                  "photo": photo, "web_token": token}
     task = asyncio.create_task(_watch_qr_login(uid, c, qr, card))
     LOGIN[uid]["task"] = task
     return True
@@ -720,7 +1005,8 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                     except Exception as e:
                         print(f"[link] QR image failed: "
                               f"{type(e).__name__}", flush=True)
-                    text, buttons = _qr_card(qr, uid)
+                    tok = (LOGIN.get(uid) or {}).get("web_token", "")
+                    text, buttons = _qr_card(qr, uid, tok)
                     try:
                         if photo:
                             await card.edit(text, buttons=buttons,
@@ -747,15 +1033,23 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                 st["step"] = "password"
                 st["task"] = None
                 _qr_cleanup(uid)
+                lines = [
+                    "Your login was approved, but this account has two-step "
+                    "verification on.",
+                    "Send your password as the next message (or `/password "
+                    "<pw>`). It is used once and deleted when possible. Type "
+                    "it exactly — phone keyboards often capitalize the first "
+                    "letter.",
+                ]
+                if st.get("web_token"):
+                    lines.append(
+                        f"Or enter it on the PC page `"
+                        f"{_web_url(st['web_token'])}` — masked box, no "
+                        "autocorrect.")
+                lines.append("`/cancel` stops.")
                 try:
-                    await card.edit(ui.card("🔒 **Two-step password**", [
-                        "Your login was approved, but this account has "
-                        "two-step verification on.",
-                        "Send your password as the next message (or "
-                        "`/password <pw>`). It is used once and deleted when "
-                        "possible.",
-                        "`/cancel` stops.",
-                    ]), buttons=None)
+                    await card.edit(ui.card("🔒 **Two-step password**", lines),
+                                    buttons=None)
                 except Exception:
                     pass
                 return
@@ -781,36 +1075,50 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
         return
 
 
-async def _submit_password(event, uid: int, pw: str) -> bool:
+async def _verify_password(uid: int, pw: str, event=None) -> tuple[str, str]:
     st = LOGIN.get(uid) or {}
     c = st.get("client")
     if c is None:
         LOGIN.pop(uid, None)
-        await event.respond("The login expired. Send `/link` to start again.")
-        return True
+        return "expired", "The login expired. Send `/link` to start again."
+    if st.get("busy"):
+        return "wait", "Still checking the previous attempt — wait a moment."
+    st["busy"] = True
     try:
         await asyncio.wait_for(c.sign_in(password=pw), 45)
     except PasswordHashInvalidError:
-        await event.respond("That password is wrong. Send it again, or "
-                            "`/cancel`.")
-        return True
+        print(f"[link] {uid} password rejected (chars={len(pw)})", flush=True)
+        return "bad", ("Telegram rejected that password. Type it exactly — "
+                       "phone keyboards often capitalize the first letter. "
+                       "Try again (or use the PC link page), or `/cancel`.")
     except FloodWaitError as e:
-        await event.respond(f"⏳ Telegram asked to wait {e.seconds}s. Try again "
-                            "after that.")
-        return True
+        return "wait", (f"⏳ Telegram asked to wait {e.seconds}s. Try again "
+                        "after that.")
     except Exception as e:
-        await event.respond(ui.error_card(
-            "Login failed", f"{type(e).__name__}: {e}",
-            "Send `/link` to start again."))
         await drop_user_session(uid, forget=False)
+        return "error", f"{type(e).__name__}: {e}"
+    finally:
+        st.pop("busy", None)
+    await _finish_login(event, uid, c, card=st.get("card"))
+    return "ok", "Account linked."
+
+
+async def _submit_password(event, uid: int, pw: str) -> bool:
+    status, message = await _verify_password(uid, pw, event=event)
+    if status == "ok":
         return True
-    await _finish_login(event, uid, c)
+    if status == "error":
+        await event.respond(ui.error_card(
+            "Login failed", message, "Send `/link` to start again."))
+        return True
+    await event.respond(message)
     return True
 
 
 async def login_flow(event, uid: int, text: str) -> bool:
     """Handle /link, /unlink and the pending login approval/password steps."""
-    raw = (text or "").strip()
+    raw_in = text or ""
+    raw = raw_in.strip()
     cmd = raw.split()[0].lower() if raw.startswith("/") else ""
     args = raw.split()[1:]
 
@@ -885,10 +1193,11 @@ async def login_flow(event, uid: int, text: str) -> bool:
             return True
         return False
     if step == "password":
-        pw = raw
         if cmd in ("/password", "/pass") and len(args) >= 1:
-            pw = raw.split(None, 1)[1]
-        if not pw:
+            pw = raw_in.strip().split(None, 1)[1]
+        else:
+            pw = raw_in
+        if not pw.strip():
             await event.respond("Send the password, or `/cancel`.")
             return True
         try:
@@ -3450,7 +3759,8 @@ def main() -> None:
             return  # mirrored content arriving in this chat, not a command
         if getattr(event.message, "fwd_from", None):
             return  # relay traffic from the feed, not a command
-        text = (event.raw_text or "").strip()
+        raw_text = event.raw_text or ""
+        text = raw_text.strip()
         shown = masked_log_text(uid, text)
         print(f"[{dt.datetime.now():%H:%M:%S}] in {uid} chat={event.chat_id} "
               f"msg={mid}: {shown!r} "
@@ -3483,7 +3793,7 @@ def main() -> None:
             return
 
         # Own-account linking for mirroring private channels (/link, password)
-        if await login_flow(event, uid, text):
+        if await login_flow(event, uid, raw_text):
             return
 
         if assistant.claims_text(uid, text):
@@ -4093,7 +4403,8 @@ def main() -> None:
                     os._exit(1)   # supervisor brings it back in 5 s
 
     async def runner():
-        global WORKER, BOT_USERNAME, PREMIUM
+        global WORKER, BOT_USERNAME, PREMIUM, LINK_LOOP
+        LINK_LOOP = asyncio.get_running_loop()
         await client.start(bot_token=CFG["token"])
         me = await client.get_me()
         BOT_USERNAME = me.username or ""
@@ -4129,6 +4440,7 @@ def main() -> None:
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
         print(f"Owner: {sorted(_owners()) or '(none)'} · allowlist: {len(ALLOW['users'])} added", flush=True)
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
+        start_link_web()
         asyncio.create_task(watchdog())
         asyncio.create_task(inbox_recovery())
         print("Watchdog: on (45 s ping)", flush=True)

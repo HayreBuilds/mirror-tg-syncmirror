@@ -1578,6 +1578,49 @@ async def test_link_engine() -> None:
         check("QR artifacts are deleted when login ends",
               not png.exists() and not page.exists())
 
+        from telethon.errors import PasswordHashInvalidError
+        class RejectPw:
+            def __init__(self):
+                self.seen = []
+            async def sign_in(self, password=None):
+                self.seen.append(password)
+                raise PasswordHashInvalidError(request=None)
+
+        rej = RejectPw()
+        old_login_state = dict(B.LOGIN)
+        B.LOGIN = {222: {"step": "password", "client": rej,
+                         "web_token": "tok1"}}
+        B.LINK_WEB["tok1"] = 222
+        try:
+            check("web state shows password step",
+                  B._web_state("tok1").get("step") == "password")
+            ev = FakeEvent(uid=222)
+            await B.login_flow(ev, 222, "  spaced pw  ")
+            check("chat password keeps exact leading/trailing spaces",
+                  rej.seen[-1] == "  spaced pw  ")
+            check("wrong password keeps password step",
+                  B.LOGIN.get(222, {}).get("step") == "password")
+            status, msg = await B._verify_password(222, "  spaced pw  ")
+            check("web password rejection returns guidance",
+                  status == "bad" and "rejected" in msg.lower())
+            page_html = B._link_page("tok1")
+            check("PC page has masked no-autocorrect password field",
+                  'type="password"' in page_html
+                  and 'autocapitalize="off"' in page_html
+                  and "Link account" in page_html)
+            tok_text, _ = B._qr_card(qr, 222, "tok1")
+            check("QR card points to the PC password page",
+                  "/link/tok1" in tok_text)
+            B._web_release(222, done=True)
+            check("web token moves to done state",
+                  "tok1" not in B.LINK_WEB and "tok1" in B.LINK_DONE)
+            check("done web state reports account linked",
+                  B._web_state("tok1").get("step") == "done")
+        finally:
+            B.LINK_WEB.pop("tok1", None)
+            B.LINK_DONE.pop("tok1", None)
+            B.LOGIN = old_login_state
+
         B.USER_CLIENTS[222] = own
         ev = FakeEvent(uid=222)
         await B.login_flow(ev, 222, "/link")
