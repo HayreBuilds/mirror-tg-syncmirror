@@ -29,6 +29,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
+import segno
 from telethon import Button, TelegramClient, events, utils
 from telethon.errors import (
     FloodWaitError, PasswordHashInvalidError, SessionPasswordNeededError)
@@ -427,10 +428,62 @@ def masked_log_text(uid: int, text: str, limit: int = 110) -> str:
     return raw[:limit]
 
 
+def _qr_paths(uid: int) -> tuple[Path, Path]:
+    uid = int(uid or 0)
+    return HERE / f"qr_link_{uid}.png", HERE / f"qr_link_{uid}.html"
+
+
+def _qr_cleanup(uid: int) -> None:
+    """Delete QR artifacts — the code is a short-lived login credential."""
+    png, page = _qr_paths(uid)
+    for p in (png, page, png.with_suffix(".tmp.png"),
+              page.with_suffix(".tmp.html")):
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+
+def _qr_png(uid: int, url: str) -> Path:
+    """Write the QR image + a local auto-refreshing page for this user."""
+    png, page = _qr_paths(uid)
+    tmp = png.with_suffix(".tmp.png")
+    segno.make(url, error="m").save(tmp, scale=8, border=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    tmp.replace(png)
+    html = f"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link your Telegram account</title>
+<style>
+ body{{background:#17212b;color:#e6e6e6;font-family:system-ui,sans-serif;
+      display:flex;flex-direction:column;align-items:center;padding:32px}}
+ img{{width:340px;height:340px;background:#fff;padding:12px;border-radius:12px}}
+ p{{max-width:440px;text-align:center;line-height:1.55}}
+ .muted{{color:#8b9bb0;font-size:13px}}
+</style></head><body>
+<h2>Scan with your phone</h2>
+<img id="qr" src="{png.name}" alt="Telegram login QR">
+<p>Telegram &rarr; <b>Settings</b> &rarr; <b>Devices</b> &rarr;
+<b>Link Desktop Device</b>, then point the camera at this screen.</p>
+<p class="muted">The code refreshes automatically — keep this page open.</p>
+<script>setInterval(function(){{document.getElementById('qr').src='{png.name}?t='+Date.now();}},2000);</script>
+</body></html>"""
+    tmp_page = page.with_suffix(".tmp.html")
+    tmp_page.write_text(html, encoding="utf-8")
+    tmp_page.replace(page)
+    return png
+
+
 async def _close_login(uid: int) -> None:
     """Drop a pending login (QR watcher, client and password state)."""
     uid = int(uid or 0)
     st = LOGIN.pop(uid, None) or {}
+    _qr_cleanup(uid)
     task = st.get("task")
     if (task is not None and task is not asyncio.current_task()
             and not task.done()):
@@ -543,6 +596,7 @@ async def _finish_login(event, uid: int, client, phone: str = "",
     save_user_sessions()
     USER_CLIENTS[int(uid)] = client
     LOGIN.pop(uid, None)
+    _qr_cleanup(uid)
     print(f"[link] {uid} linked own account {me.id} "
           f"@{me.username or '-'}", flush=True)
     who = ui.clip(name or str(me.id), 32)
@@ -564,14 +618,18 @@ async def _finish_login(event, uid: int, client, phone: str = "",
         await event.respond(text, buttons=buttons)
 
 
-def _qr_card(qr) -> tuple[str, list]:
+def _qr_card(qr, uid: int = 0) -> tuple[str, list]:
+    page = _qr_paths(uid)[1]
     return (
         ui.card("🔗 **Link your Telegram account**", [
-            "Tap **Approve login in Telegram** below on the phone where your "
-            "account is logged in, then approve the request.",
-            "No phone number or code is needed — Telegram blocks login codes "
-            "that are sent in chats.",
-            "The button refreshes automatically. `/cancel` stops.",
+            "**Scan the QR code above** with the phone where your account is "
+            "logged in: Telegram → **Settings** → **Devices** → **Link "
+            "Desktop Device**.",
+            f"On this computer you can also open `{page}` in a browser — it "
+            "refreshes the code every 2 seconds.",
+            "Or tap **Approve login in Telegram** on the phone instead of "
+            "scanning. No phone number or code is needed.",
+            "The QR refreshes automatically. `/cancel` stops.",
         ], "Used only for requests from this chat · stored on this server "
            "only."),
         [[Button.url("✅ Approve login in Telegram", qr.url)]],
@@ -604,9 +662,22 @@ async def _begin_qr_login(event, uid: int) -> bool:
             "Could not start linking", f"{type(e).__name__}: {e}",
             "Try `/link` again in a moment."))
         return True
-    text, buttons = _qr_card(qr)
-    card = await event.respond(text, buttons=buttons)
-    LOGIN[uid] = {"step": "qr", "client": c, "qr": qr, "card": card}
+    photo = None
+    try:
+        photo = str(_qr_png(uid, qr.url))
+    except Exception as e:
+        print(f"[link] QR image failed: {type(e).__name__}", flush=True)
+    text, buttons = _qr_card(qr, uid)
+    try:
+        if photo:
+            card = await event.respond(text, buttons=buttons, file=photo)
+        else:
+            card = await event.respond(text, buttons=buttons)
+    except Exception as e:
+        print(f"[link] QR send failed: {type(e).__name__}", flush=True)
+        card = await event.respond(text, buttons=buttons)
+    LOGIN[uid] = {"step": "qr", "client": c, "qr": qr, "card": card,
+                  "photo": photo}
     task = asyncio.create_task(_watch_qr_login(uid, c, qr, card))
     LOGIN[uid]["task"] = task
     return True
@@ -632,8 +703,21 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                     return
                 try:
                     await qr.recreate()
-                    text, buttons = _qr_card(qr)
-                    await card.edit(text, buttons=buttons)
+                    photo = None
+                    try:
+                        photo = str(_qr_png(uid, qr.url))
+                    except Exception as e:
+                        print(f"[link] QR image failed: "
+                              f"{type(e).__name__}", flush=True)
+                    text, buttons = _qr_card(qr, uid)
+                    try:
+                        if photo:
+                            await card.edit(text, buttons=buttons,
+                                            file=photo)
+                        else:
+                            await card.edit(text, buttons=buttons)
+                    except Exception:
+                        await card.edit(text, buttons=buttons)
                 except FloodWaitError as e:
                     await asyncio.sleep(min(e.seconds, 60))
                 except Exception as e:
@@ -646,6 +730,7 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                     return
                 st["step"] = "password"
                 st["task"] = None
+                _qr_cleanup(uid)
                 try:
                     await card.edit(ui.card("🔒 **Two-step password**", [
                         "Your login was approved, but this account has "
@@ -739,10 +824,11 @@ async def login_flow(event, uid: int, text: str) -> bool:
             return True
         if len(args) >= 1:
             await event.respond(ui.card("🔗 **One-tap login**", [
-                "No phone number is needed. Send `/link` by itself, then tap "
-                "the login button and approve it in Telegram.",
+                "No phone number is needed. Send `/link` by itself, then scan "
+                "the QR code with your phone (or tap the approval button) in "
+                "Telegram.",
                 "Telegram blocks login codes that are sent in chats, so "
-                "linking uses Telegram's own approval button.",
+                "linking uses Telegram's own QR/approval flow.",
             ]))
             return True
         info = linked_info(uid)
@@ -778,8 +864,8 @@ async def login_flow(event, uid: int, text: str) -> bool:
     step = st.get("step")
     if step == "qr":
         if not cmd:
-            await event.respond("Tap **Approve login in Telegram** above, or "
-                                "send `/cancel`.")
+            await event.respond("Scan the QR code above (or tap the approval "
+                                "button) in Telegram, or send `/cancel`.")
             return True
         return False
     if step == "password":

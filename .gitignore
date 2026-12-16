@@ -28,6 +28,9 @@ __pycache__/
 qr.html
 qr.png
 qr_url.txt
+qr_link_*.png
+qr_link_*.html
+qr_link_*.tmp.*
 # runtime resume state
 # runtime state and logs
 # secrets / credentials — never commit

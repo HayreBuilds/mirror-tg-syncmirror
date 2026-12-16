@@ -1559,6 +1559,25 @@ async def test_link_engine() -> None:
                   "no phone number is needed" in (ev.text or "").lower())
         finally:
             B._begin_qr_login = old_qr
+        qr_uid = 99887766
+        qr = SimpleNamespace(url="tg://login?token=testtoken")
+        png = B._qr_png(qr_uid, qr.url)
+        page = B._qr_paths(qr_uid)[1]
+        png_bytes = png.read_bytes()
+        page_text = page.read_text(encoding="utf-8")
+        check("QR image is a real PNG", png_bytes[:8] == b"\x89PNG\r\n\x1a\n")
+        check("QR page embeds the image and auto-refreshes",
+              f"qr_link_{qr_uid}.png" in page_text
+              and "setInterval" in page_text)
+        card_text, _ = B._qr_card(qr, qr_uid)
+        check("QR card asks to scan the code, not type a phone",
+              "scan the qr" in card_text.lower()
+              and "no phone number" in card_text.lower()
+              and f"qr_link_{qr_uid}.html" in card_text)
+        B._qr_cleanup(qr_uid)
+        check("QR artifacts are deleted when login ends",
+              not png.exists() and not page.exists())
+
         B.USER_CLIENTS[222] = own
         ev = FakeEvent(uid=222)
         await B.login_flow(ev, 222, "/link")

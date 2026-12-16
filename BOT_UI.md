@@ -83,12 +83,16 @@ allowed person links their own Telegram account once so private channels and
 groups **they** are a member of work:
 
 1. send `/link` in the bot chat
-2. tap **✅ Approve login in Telegram** and approve the request in your
-   Telegram app (no phone number or login code is shared in the chat)
+2. scan the **QR code** in that message with your phone: Telegram → Settings
+   → Devices → Link Desktop Device (or tap **✅ Approve login in Telegram**
+   and approve the request instead). The QR refreshes automatically.
+   On the computer you can also open `qr_link_<your id>.html` from the bot
+   folder — it shows the same QR and refreshes it every 2 seconds.
 3. if your account has two-step verification, send the password when asked
 
 Telegram blocks login codes typed into a chat ("code was previously shared"),
-so linking uses Telegram's own one-tap approval button instead of codes.
+so linking uses Telegram's own QR / one-tap approval flow instead of codes.
+The QR image and page are deleted as soon as the login ends.
 
 After that, requests from your chat read, copy, verify and delete with your
 linked account; the default destination is your own bot DM, and the owner's
@@ -139,7 +143,7 @@ The bot verifies the range, shows the preview, and uses the default destination
 | `/start` or `/mirror` | begin the guided flow |
 | `/status` | idle/busy, default target, current range |
 | `/cancel` | drop the current setup |
-| `/link` | one-tap login button to link your own account for private channels |
+| `/link` | QR / one-tap login to link your own account for private channels |
 | `/unlink` | remove your linked account |
 | `/help` | short instructions |
 
