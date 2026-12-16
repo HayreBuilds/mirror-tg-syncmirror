@@ -32,7 +32,8 @@ from types import SimpleNamespace
 import segno
 from telethon import Button, TelegramClient, events, utils
 from telethon.errors import (
-    FloodWaitError, PasswordHashInvalidError, SessionPasswordNeededError)
+    FloodWaitError, MessageNotModifiedError, PasswordHashInvalidError,
+    SessionPasswordNeededError)
 from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
@@ -691,7 +692,13 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
             if LOGIN.get(uid, {}).get("client") is not client:
                 return
             try:
-                await qr.wait(timeout=25)
+                remaining = max(1.0, deadline - time.time())
+                try:
+                    expires = (qr.expires - dt.datetime.now(
+                        dt.timezone.utc)).total_seconds()
+                except Exception:
+                    expires = 25.0
+                await qr.wait(timeout=min(remaining, max(5.0, expires + 1)))
             except asyncio.TimeoutError:
                 if time.time() >= deadline:
                     await _close_login(uid)
@@ -702,7 +709,11 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                         pass
                     return
                 try:
+                    old_url = qr.url
                     await qr.recreate()
+                    if qr.url == old_url:
+                        # Telegram reused the still-valid token; wait again.
+                        continue
                     photo = None
                     try:
                         photo = str(_qr_png(uid, qr.url))
@@ -716,8 +727,13 @@ async def _watch_qr_login(uid: int, client, qr, card) -> None:
                                             file=photo)
                         else:
                             await card.edit(text, buttons=buttons)
+                    except MessageNotModifiedError:
+                        pass
                     except Exception:
-                        await card.edit(text, buttons=buttons)
+                        try:
+                            await card.edit(text, buttons=buttons)
+                        except MessageNotModifiedError:
+                            pass
                 except FloodWaitError as e:
                     await asyncio.sleep(min(e.seconds, 60))
                 except Exception as e:
