@@ -290,13 +290,24 @@ def kb_review(forum: bool = False):
 def progress_card(info: dict) -> str:
     pct = float(info.get("pct", 0) or 0)
     paused = info.get("paused")
-    head = ("⏸ **Paused**" if paused else "⚡ **Mirroring**") + \
-           f"  ·  ⏱ {dur(info.get('elapsed'))}"
+    wait = info.get("wait")
+    if paused:
+        state = "⏸ **Paused**"
+    elif wait:
+        state = "⏳ **Rate limited**"
+    else:
+        state = "⚡ **Mirroring**"
+    head = f"{state}  ·  ⏱ {dur(info.get('elapsed'))}"
     rows = [
         f"{bar(pct)}  **{pct:.0f}%**",
         field("📦", "Delivered", f"{num(info.get('posted', 0))} posts"),
         field("📈", "Progress", f"{num(info.get('done', 0))} / {num(info.get('total', 0))} ids"),
     ]
+    if wait:
+        rows.append(f"⏳ Telegram rate limit — waiting {num(wait)}s")
+    if info.get("skipped"):
+        rows.append(field("🚫", "Skipped",
+                          f"{num(info['skipped'])} copyright-blocked"))
     rate = info.get("rate")
     if rate:
         rows.append(field("🚀", "Rate", f"{rate:.1f}/min · ETA {dur(info.get('eta'))}"))
@@ -337,6 +348,9 @@ def done_card(ok: bool, info: dict) -> str:
         rows.append(field("🔎", "Content check", info["check"]))
     if info.get("target"):
         rows.append(field("📤", "Target", f"`{info['target']}`"))
+    if info.get("skipped"):
+        rows.append(field("🚫", "Skipped",
+                          f"{num(info['skipped'])} copyright-blocked"))
     if info.get("missing"):
         rows.append(field("❌", "Missing", posts(info['missing'])))
         for line in info.get("missing_rows", [])[:5]:

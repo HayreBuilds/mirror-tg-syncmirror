@@ -116,6 +116,12 @@ session is never used for your request. `/unlink` removes the linked session.
 
 * jobs run one at a time; a second request gets "a job is running"
 * captions over 1024 chars are automatically continued as a reply
+* Telegram copyright-blocked text stubs (`This message couldn't be displayed…`)
+  are skipped and counted instead of being re-posted; they are excluded from
+  verification because the media is not retrievable
+* posts are paced (default 2 s between units); a Telegram rate-limit
+  (`FloodWait`) shows **⏳ Telegram rate limit — waiting Ns** on the progress
+  card, Stop interrupts the wait, and the delay backs off automatically
 * a failing post is skipped and listed; posts that already succeeded are kept
 * duplicated posts a job creates are removed automatically after a verified run
 * history of runs: `bot_ui_history.jsonl`

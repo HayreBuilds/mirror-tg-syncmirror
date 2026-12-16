@@ -457,11 +457,19 @@ Tuning (optional, in `.env`):
 ```
 FETCH_WINDOW=120        # ids read per window
 RELAY_BATCH=20          # units per batched relay (capped at 100 messages)
+POST_DELAY=2            # seconds between mirrored units (backs off on FloodWait, max 20)
 CALL_TIMEOUT_SECS=45    # one Telegram call may not hang longer than this
 AUTO_START_SECS=6       # auto-start delay for small ranges
 AUTO_START_MAX_UNITS=40 # bigger ranges wait for an explicit Start
 AUTO_START_MAX_BYTES=2147483648
 ```
+
+Copyright-blocked placeholder messages (text-only
+`This message couldn't be displayed on your device due to copyright
+infringement.`) are skipped and counted; they cannot be copied or downloaded
+and are excluded from the end-of-job verification. A FloodWait during a job
+is shown on the progress card with a countdown, **Stop** interrupts it
+without marking the unit failed, and the post delay doubles (up to 20 s).
 
 The runtime resume marker is `bot_ui_resume.json` (not committed).
 

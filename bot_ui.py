@@ -2573,6 +2573,35 @@ async def net(coro, what: str, secs: int | None = None):
                            "(network)") from None
 
 
+async def stop_sleep(st: dict, secs: float, on_tick=None,
+                     interval: float = 4.0, poll: float = 0.25) -> None:
+    """Sleep while watching Stop; raise FloodWaitInterrupted if stopped.
+
+    `on_tick(remaining)` is called at the start, every `interval` seconds and
+    once at zero so a countdown can be shown without editing too often.
+    """
+    deadline = time.time() + max(0.0, float(secs))
+    last_ui = 0.0
+    while True:
+        if st.get("stop"):
+            raise mirror.FloodWaitInterrupted()
+        remaining = max(0, int(deadline - time.time() + 0.999))
+        if on_tick is not None:
+            now = time.time()
+            if last_ui == 0.0 or remaining <= 0 or now - last_ui >= interval:
+                last_ui = now
+                try:
+                    await on_tick(remaining)
+                except Exception:
+                    pass
+        left = deadline - time.time()
+        if left <= 0:
+            break
+        await asyncio.sleep(min(poll, max(0.01, left)))
+    if st.get("stop"):
+        raise mirror.FloodWaitInterrupted()
+
+
 async def wait_with_stall(task, stamp: dict, secs: int):
     """Await a job, but give up if it stops reporting progress."""
     while True:
@@ -2649,6 +2678,7 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
             "check": st.get("verify_summary"),
             "missing": st.get("missing_n", 0),
             "target": target_label(st)[0],
+            "skipped": st.get("skipped_n", 0),
             "failures": failures,
             "stopped": bool(st.get("stopped")),
         }
@@ -3082,10 +3112,8 @@ def same_msg(a, b) -> bool:
 
 
 def real_units(units):
-    """Drop service messages (pins/joins) and empty posts: nothing to copy."""
-    return [u for u in units
-            if any(getattr(m, "media", None) is not None or (m.raw_text or "")
-                   for m in u)]
+    """Drop service messages, empty posts and copyright-blocked stubs."""
+    return [u for u in units if any(vfy.deliverable(m) for m in u)]
 
 
 def make_args(topic, is_bot=None):
@@ -3259,9 +3287,14 @@ async def run_job(client, st, status):
             wmsgs = await net(expand_albums(client, source, wmsgs),
                               "read the album", secs=budget)
             wmsgs = {k: v for k, v in wmsgs.items()
-                     if k not in posted_set and k > resume_from
-                     and not getattr(v, "action", None)
-                     and (v.media is not None or (v.raw_text or ""))}
+                     if k not in posted_set and k > resume_from}
+            blocked = [v for v in wmsgs.values()
+                       if vfy.is_copyright_placeholder(v)]
+            if blocked:
+                stats["skipped"] += len(blocked)
+                st["skipped_n"] = stats["skipped"]
+                _t(f"skipped {len(blocked)} copyright-blocked placeholder(s)")
+            wmsgs = {k: v for k, v in wmsgs.items() if vfy.deliverable(v)}
             for u in real_units(build_units(wmsgs)):
                 yield u
 
@@ -3271,7 +3304,12 @@ async def run_job(client, st, status):
     ok = True
     t0 = time.time()
     cached: dict[int, object] = {}
-    stats = {"done": 0, "head": "", "last": ""}
+    stats = {"done": 0, "head": "", "last": "", "skipped": 0}
+    try:
+        base_delay = max(0.0, float(os.environ.get("POST_DELAY", "2")))
+    except (TypeError, ValueError):
+        base_delay = 2.0
+    post_delay = {"cur": base_delay}
 
     def refresh_live() -> str:
         elapsed = max(0.001, time.time() - t0)
@@ -3279,29 +3317,64 @@ async def run_job(client, st, status):
         pct = (100.0 * done / total_est) if total_est else 0.0
         rate = (len(posted) / elapsed * 60) if posted else 0.0
         eta = ((total_est - done) / rate * 60) if rate else None
+        wait_left = st.get("flood_wait_left")
         st["live"] = {"head": stats["head"], "posted": len(posted),
                       "done": done, "total": total_est, "pct": pct,
-                      "elapsed": elapsed}
+                      "elapsed": elapsed, "wait": wait_left,
+                      "skipped": stats["skipped"]}
         return ui.progress_card({
             "pct": pct, "posted": len(posted), "done": done,
             "total": total_est, "elapsed": elapsed, "rate": rate,
             "eta": eta, "head": stats["head"], "last": stats["last"],
-            "paused": bool(st.get("paused")),
+            "paused": bool(st.get("paused")), "wait": wait_left,
+            "skipped": stats["skipped"],
         })
 
-    async def show_progress(head: str = "") -> None:
+    async def show_progress(head: str = "", force: bool = False) -> None:
         if head:
             stats["head"] = head
         await status(refresh_live(),
                      ui.kb_progress(bool(st.get("paused")),
                                     chat_url(target, st.get("topic"))),
-                     force=False)
+                     force=force)
 
     async def gate() -> bool:
         """Pause / stop checkpoints between posts (inline buttons)."""
         while st.get("paused") and not st.get("stop"):
             await asyncio.sleep(0.5)
         return not st.get("stop")
+
+    async def pace() -> None:
+        """Delay between posts, checking Stop / Pause while waiting."""
+        delay = max(0.0, float(post_delay["cur"]))
+        if delay <= 0 or st.get("stop"):
+            return
+        deadline = time.time() + delay
+        while not st.get("stop") and not st.get("paused"):
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            await asyncio.sleep(min(0.25, rem))
+
+    async def flood_hook(wait: int, attempt: int, tries: int) -> None:
+        """Make a FloodWait visible on the card, stoppable, and back off."""
+        post_delay["cur"] = min(20.0, max(2.0, post_delay["cur"] * 2.0))
+        st["flood_wait"] = wait
+        st["flood_wait_left"] = wait
+        print(f"[flood] waiting {wait}s · post delay now "
+              f"{post_delay['cur']:.1f}s", flush=True)
+
+        async def tick(remaining: int) -> None:
+            st["flood_wait_left"] = remaining
+            await show_progress(force=True)
+
+        try:
+            await stop_sleep(st, wait, tick)
+        finally:
+            st.pop("flood_wait", None)
+            st.pop("flood_wait_left", None)
+        if st.get("stop"):
+            raise mirror.FloodWaitInterrupted()
 
     async def unit_for_bot(unit):
         """Same album, but with the bot's own file references."""
@@ -3414,6 +3487,8 @@ async def run_job(client, st, status):
         head = (f"{n}/~{total_est} · {first.id}..{last.id} · "
                 f"{kind_of(first)} {human(media_size(first))}")
         stats["done"] = n - 1
+        old_hook = mirror.FLOOD_HOOK
+        mirror.FLOOD_HOOK = flood_hook
         try:
             await show_progress(head)
             rep = progress_reporter(show_progress, head)
@@ -3437,6 +3512,8 @@ async def run_job(client, st, status):
                         out = await copy_unit(botc, bot_target, bunit, bot_args)
                         sender, starget = botc, bot_target
                         print(f"[bot-copy] {first.id}..{last.id} ok", flush=True)
+                except mirror.FloodWaitInterrupted:
+                    raise
                 except Exception as be:
                     print(f"[bot-copy] {first.id}..{last.id} -> "
                           f"{type(be).__name__}: {be}", flush=True)
@@ -3451,6 +3528,8 @@ async def run_job(client, st, status):
                     out = await relay_unit(unit, first, last)
                     if out:
                         sender, starget = client, target
+                except mirror.FloodWaitInterrupted:
+                    raise
                 except Exception as e:
                     print(f"[relay] {first.id}..{last.id} failed: "
                           f"{type(e).__name__}: {e}", flush=True)
@@ -3461,6 +3540,8 @@ async def run_job(client, st, status):
                 try:
                     out = await copy_unit(client, target, unit, args)
                     sender, starget = client, target
+                except mirror.FloodWaitInterrupted:
+                    raise
                 except Exception as e:
                     why = type(e).__name__
                     print(f"[copy] {first.id}..{last.id} fell back: {why}: {e}",
@@ -3472,6 +3553,8 @@ async def run_job(client, st, status):
                             out = await relay_unit(unit, first, last)
                             if out:
                                 sender, starget = client, target
+                        except mirror.FloodWaitInterrupted:
+                            raise
                         except Exception as re:
                             print(f"[relay] {first.id}..{last.id} failed: "
                                   f"{type(re).__name__}: {re}", flush=True)
@@ -3501,6 +3584,10 @@ async def run_job(client, st, status):
             posted_set.update(m.id for m in unit)
             stats["last"] = ui.clip(first.raw_text or kind_of(first), 36)
             await resume_mark(rkey, last.id)
+        except mirror.FloodWaitInterrupted:
+            st["stopped"] = True
+            print(f"[stop] interrupted flood wait at "
+                  f"{first.id}..{last.id}", flush=True)
         except Exception as e:
             # keep everything that already went through; just note this unit
             why = type(e).__name__
@@ -3514,13 +3601,33 @@ async def run_job(client, st, status):
                                     f"{first.id}..{last.id} · {why}")
             except Exception:
                 pass
+        finally:
+            mirror.FLOOD_HOOK = old_hook
 
     async def batched_relay(batch):
         """Relay each unit through the private relay channel, in order."""
         outs: list[list] = []
-        for unit in batch:
-            out = await relay_unit(unit, unit[0], unit[-1])
-            outs.append(out if isinstance(out, list) else ([out] if out else []))
+        old_hook = mirror.FLOOD_HOOK
+        mirror.FLOOD_HOOK = flood_hook
+        try:
+            for i, unit in enumerate(batch):
+                if st.get("stop"):
+                    break
+                if i:
+                    if not await gate():
+                        break
+                    await pace()
+                try:
+                    out = await relay_unit(unit, unit[0], unit[-1])
+                except mirror.FloodWaitInterrupted:
+                    st["stopped"] = True
+                    print(f"[stop] interrupted flood wait at "
+                          f"{unit[0].id}..{unit[-1].id}", flush=True)
+                    break
+                outs.append(out if isinstance(out, list)
+                            else ([out] if out else []))
+        finally:
+            mirror.FLOOD_HOOK = old_hook
         return outs
 
     all_units: list[list] = []
@@ -3542,6 +3649,7 @@ async def run_job(client, st, status):
                 and bot_source is not None and st.get("uid")):
             try:
                 outs = await batched_relay(batch)
+                delivered = batch[:len(outs)]
                 for unit, out in zip(batch, outs):
                     n += 1
                     all_units.append(unit)
@@ -3557,10 +3665,14 @@ async def run_job(client, st, status):
                     posted_set.update(m.id for m in unit)
                     await resume_mark(rkey, unit[-1].id)
                 stats["done"] = n
-                stats["last"] = ui.clip(batch[-1][0].raw_text
-                                        or kind_of(batch[-1][0]), 36)
-                await show_progress(f"{n}/~{total_est} · "
-                                    f"{batch[0][0].id}..{batch[-1][-1].id} · batch")
+                if delivered:
+                    stats["last"] = ui.clip(delivered[-1][0].raw_text
+                                            or kind_of(delivered[-1][0]), 36)
+                    await show_progress(
+                        f"{n}/~{total_est} · "
+                        f"{delivered[0][0].id}..{delivered[-1][-1].id} · batch")
+                if not st.get("stop") and delivered:
+                    await pace()
             except Exception as e:
                 print(f"[relay] batch failed: {type(e).__name__}: {e}",
                       flush=True)
@@ -3569,16 +3681,23 @@ async def run_job(client, st, status):
                         break
                     n += 1
                     await run_one(unit, n)
+                    if st.get("stop"):
+                        break
+                    await pace()
         else:
             for unit in batch:
                 if not await gate():
                     break
                 n += 1
                 await run_one(unit, n)
+                if st.get("stop"):
+                    break
+                await pace()
 
     if st.get("stop"):
         st["stopped"] = True
         _t("stopped by user; delivered posts are kept")
+    st["skipped_n"] = stats["skipped"]
 
     # ---- content verification (automatic, every job) --------------------
     # Re-read what this job posted and match it against the source by content,
@@ -3641,12 +3760,17 @@ async def run_job(client, st, status):
              for _, di in vres["matched"]]
     if not src_msgs:
         # every id was already delivered by an earlier run of this range
-        st["verify_summary"] = "already complete — nothing had to be re-sent"
+        st["verify_summary"] = (
+            f"nothing deliverable — {stats['skipped']} copyright-blocked skipped"
+            if stats["skipped"] and not all_units
+            else "already complete — nothing had to be re-sent")
     else:
         st["verify_summary"] = (
             f"{ui.num(len(vres['matched']))} matched · {missing_n} missing · "
             f"{len(surplus)} duplicate(s)"
             + (f" · removed {removed}" if removed else "")
+            + (f" · {stats['skipped']} copyright-blocked skipped"
+               if stats["skipped"] else "")
             + (" · stopped early" if st.get("stopped") else ""))
     st["units_done"] = len(all_units)
     st["missing_n"] = missing_n

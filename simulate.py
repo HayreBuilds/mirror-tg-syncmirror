@@ -66,7 +66,10 @@ load_env()
 import assistant as A          # noqa: E402
 import bot_ui as B              # noqa: E402
 import evals                    # noqa: E402
+import mirror as M              # noqa: E402
 import tasks as T               # noqa: E402
+import ui as UI                 # noqa: E402
+import verify as V              # noqa: E402
 import capabilities as C        # noqa: E402
 import orchestrator as O        # noqa: E402
 
@@ -1669,6 +1672,113 @@ async def test_mirror_echo() -> None:
     B.MIRROR_POSTED.clear()
 
 
+async def test_mirror_rate_limits() -> None:
+    """Copyright stubs are skipped; FloodWait is visible and stoppable."""
+    exact_text = ("This message couldn't be displayed on your device "
+                  "due to copyright infringement.")
+
+    def msg(text, media=None, action=None):
+        return SimpleNamespace(raw_text=text, media=media, action=action)
+
+    exact = msg(exact_text)
+    check("exact copyright placeholder is detected",
+          V.is_copyright_placeholder(exact))
+    check("copyright placeholder is not deliverable/verifiable",
+          not V.deliverable(exact))
+    check("copyright placeholder wording variants are detected",
+          V.is_copyright_placeholder(msg(
+              "This message can't be displayed on your device due to copyright infringement"))
+          and V.is_copyright_placeholder(msg("  " + exact_text + "  ")))
+    normal = msg("hello")
+    check("ordinary text stays deliverable",
+          not V.is_copyright_placeholder(normal) and V.deliverable(normal))
+    with_media = msg(exact_text, media=object())
+    check("media post with placeholder caption is not skipped",
+          not V.is_copyright_placeholder(with_media))
+    units = B.real_units([[exact], [normal], [msg("")],
+                          [msg("", action=object())]])
+    check("real_units drops copyright placeholders and keeps real posts",
+          units == [[normal]])
+    progress = UI.progress_card({"wait": 527, "skipped": 20,
+                                 "done": 74, "total": 100})
+    check("progress card shows rate-limit countdown",
+          "⏳ Telegram rate limit — waiting 527s" in progress)
+    check("progress card shows skipped placeholders",
+          "20 copyright-blocked" in progress)
+    check("progress card hides rate limit when not waiting",
+          "Telegram rate limit" not in UI.progress_card(
+              {"done": 1, "total": 2}))
+    done = UI.done_card(True, {"skipped": 12, "posted": 3, "units": 3})
+    check("done card reports skipped placeholders",
+          "12 copyright-blocked" in done)
+
+    calls: list[int] = []
+    hooks: list[tuple] = []
+
+    async def factory():
+        calls.append(1)
+        if len(calls) == 1:
+            raise M.FloodWaitError(request=None, capture=3)
+        return "sent"
+
+    async def hook(wait, attempt, tries):
+        hooks.append((wait, attempt, tries))
+
+    old_hook = M.FLOOD_HOOK
+    M.FLOOD_HOOK = hook
+    try:
+        got = await M.retry_flood(factory)
+    finally:
+        M.FLOOD_HOOK = old_hook
+    check("retry_flood calls FLOOD_HOOK and retries",
+          got == "sent" and hooks == [(5, 1, 5)])
+
+    async def interrupt_hook(wait, attempt, tries):
+        raise M.FloodWaitInterrupted()
+
+    async def always_flood():
+        raise M.FloodWaitError(request=None, capture=10)
+
+    M.FLOOD_HOOK = interrupt_hook
+    interrupted = None
+    try:
+        try:
+            await M.retry_flood(always_flood)
+        except M.FloodWaitInterrupted as e:
+            interrupted = e
+    finally:
+        M.FLOOD_HOOK = old_hook
+    check("stop during flood wait interrupts retry_flood",
+          isinstance(interrupted, M.FloodWaitInterrupted))
+
+    ticks: list[int] = []
+
+    async def tick(remaining):
+        ticks.append(remaining)
+
+    await B.stop_sleep({}, 0.05, tick, interval=0.01, poll=0.01)
+    check("stop_sleep finishes a short wait and reports zero",
+          bool(ticks) and ticks[-1] == 0)
+
+    st: dict = {}
+
+    async def stopper():
+        await asyncio.sleep(0.05)
+        st["stop"] = True
+
+    stopper_task = asyncio.create_task(stopper())
+    t0 = time.time()
+    interrupted = None
+    try:
+        await B.stop_sleep(st, 30, None, poll=0.01)
+    except M.FloodWaitInterrupted as e:
+        interrupted = e
+    await stopper_task
+    check("stop_sleep is interrupted by Stop without waiting 30s",
+          isinstance(interrupted, M.FloodWaitInterrupted)
+          and time.time() - t0 < 1.0)
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -1705,6 +1815,7 @@ async def main() -> int:
     await test_access()
     await test_link_engine()
     await test_mirror_echo()
+    await test_mirror_rate_limits()
     if args.rag:
         await test_rag()
 

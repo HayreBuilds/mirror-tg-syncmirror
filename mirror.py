@@ -320,8 +320,8 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
                 m = await client.get_messages(entity, ids=m.id)
                 await asyncio.sleep(1)
             except FloodWaitError as e:
-                print(f"\n  {label}: flood wait {e.seconds}s")
-                await asyncio.sleep(int(e.seconds) + 2)
+                print(f"\n  {label}: flood wait {e.seconds}s", flush=True)
+                await _flood_sleep(int(e.seconds) + 2)
             except (ConnectionError, asyncio.TimeoutError, TimeoutError, OSError) as e:
                 attempts += 1
                 print(f"\n  {label}: {type(e).__name__}, retry {attempts}")
@@ -460,7 +460,8 @@ async def fast_upload_big(client, path: Path, label: str, workers: int = 8,
                             print()
                     return
                 except FloodWaitError as e:
-                    await asyncio.sleep(int(e.seconds) + 2)
+                    print(f"\n  {label}: flood wait {e.seconds}s", flush=True)
+                    await _flood_sleep(int(e.seconds) + 2)
                 except (ConnectionError, asyncio.TimeoutError, TimeoutError, OSError):
                     await asyncio.sleep(min(20, 2 + attempt * 2))
             raise RuntimeError(f"{label}: upload part {i} failed")
@@ -621,14 +622,31 @@ async def copy_unit(client, target, unit, args):
     return await fetch_sent(client, target, sent_ids(res))
 
 
+class FloodWaitInterrupted(Exception):
+    """Raised by a FLOOD_HOOK when the user stops during a flood wait."""
+
+
+# Optional async hook(wait_seconds, attempt, tries), installed by the bot job
+# so a flood wait is shown on the progress card and Stop can interrupt it.
+FLOOD_HOOK = None
+
+
+async def _flood_sleep(wait: int, attempt: int = 1, tries: int = 0) -> None:
+    hook = FLOOD_HOOK
+    if hook is not None:
+        await hook(int(wait), attempt, tries)
+    else:
+        await asyncio.sleep(int(wait))
+
+
 async def retry_flood(factory, tries: int = 5):
-    for _ in range(tries):
+    for attempt in range(1, tries + 1):
         try:
             return await factory()
         except FloodWaitError as e:
             wait = int(e.seconds) + 2
-            print(f"\n  flood wait {wait}s")
-            await asyncio.sleep(wait)
+            print(f"\n  flood wait {wait}s", flush=True)
+            await _flood_sleep(wait, attempt, tries)
     return await factory()
 
 

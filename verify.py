@@ -13,7 +13,12 @@ document id, so duplicates are detected exactly.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
+
+COPYRIGHT_PLACEHOLDER_RE = re.compile(
+    r"^this message (?:couldn't|could not|can't|cannot) be displayed on "
+    r"your device due to copyright infringement\.?$", re.I)
 
 
 def caption(m) -> str:
@@ -28,9 +33,22 @@ def size(m) -> int:
     return getattr(getattr(m, "file", None), "size", 0) or 0
 
 
+def is_copyright_placeholder(m) -> bool:
+    """Telegram's text-only stub for media blocked by a copyright complaint.
+
+    It has no media and carries no user content, so mirroring it would just
+    spam the destination with the notice. It cannot be downloaded or copied.
+    """
+    return (getattr(m, "media", None) is None
+            and not getattr(m, "action", None)
+            and bool(COPYRIGHT_PLACEHOLDER_RE.match(
+                (m.raw_text or "").strip())))
+
+
 def deliverable(m) -> bool:
-    """Service messages (pins/joins) and empty posts carry nothing to copy."""
+    """Service messages, empty posts and copyright stubs carry nothing."""
     return (not getattr(m, "action", None)
+            and not is_copyright_placeholder(m)
             and (m.media is not None or (m.raw_text or "").strip()))
 
 
