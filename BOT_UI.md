@@ -83,15 +83,19 @@ allowed person links their own Telegram account once so private channels and
 groups **they** are a member of work:
 
 1. send `/link` in the bot chat
-2. send your phone number in international format (e.g. `+251912345678`)
-3. send the login code Telegram sends you (and the 2FA password if enabled)
+2. tap **✅ Approve login in Telegram** and approve the request in your
+   Telegram app (no phone number or login code is shared in the chat)
+3. if your account has two-step verification, send the password when asked
+
+Telegram blocks login codes typed into a chat ("code was previously shared"),
+so linking uses Telegram's own one-tap approval button instead of codes.
 
 After that, requests from your chat read, copy, verify and delete with your
 linked account; the default destination is your own bot DM, and the owner's
 session is never used for your request. `/unlink` removes the linked session.
 
-* phone, code and password messages are masked in `bot_ui.log` and deleted
-  when Telegram allows
+* phone/code arguments and 2FA passwords are masked in `bot_ui.log` and
+  deleted when Telegram allows
 * sessions live in `user_sessions.json` (chmod 600, gitignored) and reconnect
   automatically after a restart
 * an allowed user who has not linked an account is asked to `/link` instead
@@ -135,7 +139,7 @@ The bot verifies the range, shows the preview, and uses the default destination
 | `/start` or `/mirror` | begin the guided flow |
 | `/status` | idle/busy, default target, current range |
 | `/cancel` | drop the current setup |
-| `/link` | link your own account for private channels (`/link <phone>`) |
+| `/link` | one-tap login button to link your own account for private channels |
 | `/unlink` | remove your linked account |
 | `/help` | short instructions |
 

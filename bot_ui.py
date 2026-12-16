@@ -31,8 +31,7 @@ from types import SimpleNamespace
 
 from telethon import Button, TelegramClient, events, utils
 from telethon.errors import (
-    FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
-    PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
+    FloodWaitError, PasswordHashInvalidError, SessionPasswordNeededError)
 from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
@@ -414,16 +413,11 @@ def client_for_uid(uid: int, fallback=None):
     return WORKER
 
 
-def _phone_ok(raw: str) -> bool:
-    s = re.sub(r"[\s\-()]", "", raw or "")
-    return bool(re.fullmatch(r"\+?\d{7,15}", s))
-
-
 def masked_log_text(uid: int, text: str, limit: int = 110) -> str:
     """Never write login secrets (phone/code/password) to the log."""
     raw = text or ""
     lstate = LOGIN.get(int(uid or 0)) or {}
-    if lstate.get("step") in ("phone", "code", "password"):
+    if lstate.get("step") in ("password", "phone", "code"):
         return f"<{lstate['step']} input>"
     low = raw.lower()
     if low.startswith(("/password ", "/pass ")):
@@ -433,9 +427,25 @@ def masked_log_text(uid: int, text: str, limit: int = 110) -> str:
     return raw[:limit]
 
 
+async def _close_login(uid: int) -> None:
+    """Drop a pending login (QR watcher, client and password state)."""
+    uid = int(uid or 0)
+    st = LOGIN.pop(uid, None) or {}
+    task = st.get("task")
+    if (task is not None and task is not asyncio.current_task()
+            and not task.done()):
+        task.cancel()
+    c = st.get("client")
+    if c is not None:
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+
+
 async def drop_user_session(uid: int, forget: bool = False) -> None:
     uid = int(uid or 0)
-    LOGIN.pop(uid, None)
+    await _close_login(uid)
     old = USER_CLIENTS.pop(uid, None)
     if old is not None:
         try:
@@ -511,7 +521,8 @@ class UserSessionOffline(SystemExit):
     """Raised when the user engine is required but not connected."""
 
 
-async def _finish_login(event, uid: int, client, phone: str) -> None:
+async def _finish_login(event, uid: int, client, phone: str = "",
+                        card=None) -> None:
     me = await client.get_me()
     name = " ".join(x for x in (getattr(me, "first_name", "") or "",
                                 getattr(me, "last_name", "") or "") if x)
@@ -536,46 +547,53 @@ async def _finish_login(event, uid: int, client, phone: str) -> None:
           f"@{me.username or '-'}", flush=True)
     who = ui.clip(name or str(me.id), 32)
     link = f" (@{me.username})" if me.username else ""
-    await event.respond(ui.card("✅ **Account linked**", [
+    text = ui.card("✅ **Account linked**", [
         f"Account: **{who}**{link}",
         f"User id: `{me.id}`",
         "Now this chat reads and copies with your account — private channels "
         "and groups you are a member of will work when you send their links.",
-    ], "`/unlink` removes the linked session."),
-        buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
-
-
-async def _begin_login(event, uid: int, phone: str) -> bool:
-    old = LOGIN.get(uid) or {}
-    if old.get("client") is not None:
+    ], "`/unlink` removes the linked session.")
+    buttons = [[Button.inline("🏠 Menu", b"menu:home")]]
+    if card is not None:
         try:
-            await old["client"].disconnect()
+            await card.edit(text, buttons=buttons)
+            return
         except Exception:
             pass
-    phone = re.sub(r"[\s\-()]", "", phone)
-    if not phone.startswith("+"):
-        phone = "+" + phone
+    if event is not None:
+        await event.respond(text, buttons=buttons)
+
+
+def _qr_card(qr) -> tuple[str, list]:
+    return (
+        ui.card("🔗 **Link your Telegram account**", [
+            "Tap **Approve login in Telegram** below on the phone where your "
+            "account is logged in, then approve the request.",
+            "No phone number or code is needed — Telegram blocks login codes "
+            "that are sent in chats.",
+            "The button refreshes automatically. `/cancel` stops.",
+        ], "Used only for requests from this chat · stored on this server "
+           "only."),
+        [[Button.url("✅ Approve login in Telegram", qr.url)]],
+    )
+
+
+async def _begin_qr_login(event, uid: int) -> bool:
+    """Start Telegram's QR-style approval flow without sharing a code."""
+    await _close_login(uid)
     c = TelegramClient(StringSession(), CFG["api_id"], CFG["api_hash"],
                        connection_retries=5, retry_delay=2,
                        request_retries=5, timeout=30)
     try:
         await asyncio.wait_for(c.connect(), 30)
-        sent = await asyncio.wait_for(c.send_code_request(phone), 45)
+        qr = await asyncio.wait_for(c.qr_login(), 45)
     except FloodWaitError as e:
         try:
             await c.disconnect()
         except Exception:
             pass
         await event.respond(f"⏳ Telegram asked to wait {e.seconds}s before "
-                            "sending a code. Try `/link` again later.")
-        return True
-    except PhoneNumberInvalidError:
-        try:
-            await c.disconnect()
-        except Exception:
-            pass
-        await event.respond("Telegram says that phone number is invalid. "
-                            "Send it with country code, like `+251912345678`.")
+                            "linking. Try `/link` again later.")
         return True
     except Exception as e:
         try:
@@ -583,60 +601,83 @@ async def _begin_login(event, uid: int, phone: str) -> bool:
         except Exception:
             pass
         await event.respond(ui.error_card(
-            "Could not send the code", f"{type(e).__name__}: {e}",
+            "Could not start linking", f"{type(e).__name__}: {e}",
             "Try `/link` again in a moment."))
         return True
-    LOGIN[uid] = {"step": "code", "client": c, "phone": phone,
-                  "hash": getattr(sent, "phone_code_hash", "")}
-    await event.respond(ui.card("📨 **Login code sent**", [
-        f"Sent to `{ui.clip(phone, 20)}`. Open your Telegram app — the code "
-        "arrives there.",
-        "Send the code here (or `/code 12345`). `/cancel` stops.",
-    ], "The code is used once and your message is deleted when possible."))
+    text, buttons = _qr_card(qr)
+    card = await event.respond(text, buttons=buttons)
+    LOGIN[uid] = {"step": "qr", "client": c, "qr": qr, "card": card}
+    task = asyncio.create_task(_watch_qr_login(uid, c, qr, card))
+    LOGIN[uid]["task"] = task
     return True
 
 
-async def _submit_code(event, uid: int, code: str) -> bool:
-    st = LOGIN.get(uid) or {}
-    c = st.get("client")
-    if c is None:
-        LOGIN.pop(uid, None)
-        await event.respond("The login expired. Send `/link` to start again.")
-        return True
+async def _watch_qr_login(uid: int, client, qr, card) -> None:
+    """Wait for the user to approve the login button; refresh the token."""
+    deadline = time.time() + 300
     try:
-        await asyncio.wait_for(
-            c.sign_in(phone=st.get("phone"), code=code,
-                      phone_code_hash=st.get("hash")), 45)
-    except SessionPasswordNeededError:
-        st["step"] = "password"
-        LOGIN[uid] = st
-        await event.respond(ui.card("🔒 **Two-step password**", [
-            "This account has two-step verification on.",
-            "Send the password as the next message (or `/password <pw>`). "
-            "It is used once and deleted when possible.",
-            "`/cancel` stops.",
-        ]))
-        return True
-    except PhoneCodeInvalidError:
-        await event.respond("That code is wrong. Send the code from your "
-                            "Telegram app again, or `/cancel`.")
-        return True
-    except PhoneCodeExpiredError:
-        await drop_user_session(uid, forget=False)
-        await event.respond("The code expired. Send `/link` to try again.")
-        return True
-    except FloodWaitError as e:
-        await event.respond(f"⏳ Telegram asked to wait {e.seconds}s. Try the "
-                            "code again after that.")
-        return True
-    except Exception as e:
-        await event.respond(ui.error_card(
-            "Login failed", f"{type(e).__name__}: {e}",
-            "Send `/link` to start again."))
-        await drop_user_session(uid, forget=False)
-        return True
-    await _finish_login(event, uid, c, st.get("phone") or "")
-    return True
+        while True:
+            if LOGIN.get(uid, {}).get("client") is not client:
+                return
+            try:
+                await qr.wait(timeout=25)
+            except asyncio.TimeoutError:
+                if time.time() >= deadline:
+                    await _close_login(uid)
+                    try:
+                        await card.edit("Login request expired. Send `/link` "
+                                        "to try again.", buttons=None)
+                    except Exception:
+                        pass
+                    return
+                try:
+                    await qr.recreate()
+                    text, buttons = _qr_card(qr)
+                    await card.edit(text, buttons=buttons)
+                except FloodWaitError as e:
+                    await asyncio.sleep(min(e.seconds, 60))
+                except Exception as e:
+                    print(f"[link] QR refresh failed: "
+                          f"{type(e).__name__}", flush=True)
+                continue
+            except SessionPasswordNeededError:
+                st = LOGIN.get(uid)
+                if st is None or st.get("client") is not client:
+                    return
+                st["step"] = "password"
+                st["task"] = None
+                try:
+                    await card.edit(ui.card("🔒 **Two-step password**", [
+                        "Your login was approved, but this account has "
+                        "two-step verification on.",
+                        "Send your password as the next message (or "
+                        "`/password <pw>`). It is used once and deleted when "
+                        "possible.",
+                        "`/cancel` stops.",
+                    ]), buttons=None)
+                except Exception:
+                    pass
+                return
+            except FloodWaitError as e:
+                await asyncio.sleep(min(e.seconds, 60))
+                continue
+            except Exception as e:
+                if LOGIN.get(uid, {}).get("client") is not client:
+                    return
+                await _close_login(uid)
+                try:
+                    await card.edit(ui.error_card(
+                        "Login failed", f"{type(e).__name__}: {e}",
+                        "Send `/link` to try again."), buttons=None)
+                except Exception:
+                    pass
+                return
+            if LOGIN.get(uid, {}).get("client") is not client:
+                return
+            await _finish_login(None, uid, client, card=card)
+            return
+    except asyncio.CancelledError:
+        return
 
 
 async def _submit_password(event, uid: int, pw: str) -> bool:
@@ -662,12 +703,12 @@ async def _submit_password(event, uid: int, pw: str) -> bool:
             "Send `/link` to start again."))
         await drop_user_session(uid, forget=False)
         return True
-    await _finish_login(event, uid, c, st.get("phone") or "")
+    await _finish_login(event, uid, c)
     return True
 
 
 async def login_flow(event, uid: int, text: str) -> bool:
-    """Handle /link, /unlink and the pending phone/code/password steps."""
+    """Handle /link, /unlink and the pending login approval/password steps."""
     raw = (text or "").strip()
     cmd = raw.split()[0].lower() if raw.startswith("/") else ""
     args = raw.split()[1:]
@@ -696,16 +737,13 @@ async def login_flow(event, uid: int, text: str) -> bool:
                                         "Other accounts link their own with "
                                         "`/link`."))
             return True
-        if raw.lower().startswith("/link ") and len(args) >= 1:
-            phone = args[0]
-            if _phone_ok(phone):
-                try:
-                    await event.delete()
-                except Exception:
-                    pass
-                return await _begin_login(event, uid, phone)
-            await event.respond("Send the phone in international format, e.g. "
-                                "`+251912345678`.")
+        if len(args) >= 1:
+            await event.respond(ui.card("🔗 **One-tap login**", [
+                "No phone number is needed. Send `/link` by itself, then tap "
+                "the login button and approve it in Telegram.",
+                "Telegram blocks login codes that are sent in chats, so "
+                "linking uses Telegram's own approval button.",
+            ]))
             return True
         info = linked_info(uid)
         if info or uid in USER_CLIENTS:
@@ -716,27 +754,10 @@ async def login_flow(event, uid: int, text: str) -> bool:
                 + (f" (@{uname})" if uname else ""),
                 "Private channels and groups this account is a member of work "
                 "when you send their links.",
-            ], "`/unlink` removes it · `/link <phone>` replaces it."),
+            ], "`/unlink` removes it · then `/link` again to replace it."),
                 buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
             return True
-        old = LOGIN.get(uid) or {}
-        if old.get("client") is not None:
-            try:
-                await old["client"].disconnect()
-            except Exception:
-                pass
-        LOGIN[uid] = {"step": "phone"}
-        await event.respond(ui.card("🔗 **Link your Telegram account**", [
-            "The mirror reads and copies with the linked account. To mirror "
-            "from **your private channels or groups**, link your own account: "
-            "the owner's account cannot see chats it is not in.",
-            "Send your phone number in international format "
-            "(for example `+251912345678`).",
-            "Telegram will send a login code to your Telegram app. "
-            "`/cancel` stops.",
-        ], "Used only for requests from this chat · stored on this server "
-           "only."))
-        return True
+        return await _begin_qr_login(event, uid)
 
     if cmd == "/unlink":
         if uid in _owners():
@@ -752,30 +773,15 @@ async def login_flow(event, uid: int, text: str) -> bool:
     st = LOGIN.get(uid)
     if st is None:
         return False
-    if cmd and cmd not in ("/code", "/password", "/pass"):
+    if cmd and cmd not in ("/password", "/pass"):
         return False
     step = st.get("step")
-    if step == "phone":
-        phone = re.sub(r"[\s\-()]", "", raw)
-        if not _phone_ok(phone):
-            await event.respond("That doesn't look like a phone number. Send "
-                                "it like `+251912345678`, or `/cancel`.")
+    if step == "qr":
+        if not cmd:
+            await event.respond("Tap **Approve login in Telegram** above, or "
+                                "send `/cancel`.")
             return True
-        try:
-            await event.delete()
-        except Exception:
-            pass
-        return await _begin_login(event, uid, phone)
-    if step == "code":
-        code = (args[0] if cmd == "/code" and args else raw).replace(" ", "")
-        if not code.isdigit():
-            await event.respond("Send the login code as digits, or `/cancel`.")
-            return True
-        try:
-            await event.delete()
-        except Exception:
-            pass
-        return await _submit_code(event, uid, code)
+        return False
     if step == "password":
         pw = raw
         if cmd in ("/password", "/pass") and len(args) >= 1:
@@ -788,7 +794,7 @@ async def login_flow(event, uid: int, text: str) -> bool:
         except Exception:
             pass
         return await _submit_password(event, uid, pw)
-    LOGIN.pop(uid, None)
+    await _close_login(uid)
     return False
 
 
@@ -1782,11 +1788,11 @@ async def run_command_button(event, name: str) -> None:
                      "when you send their links."]
         else:
             lines = ["🔗 No account linked yet.",
-                     "Send `/link` in this chat to link your own Telegram "
-                     "account, so links to private channels **you** are a "
-                     "member of can be mirrored.",
-                     "Codes and passwords are used once and deleted when "
-                     "possible."]
+                     "Send `/link` in this chat and tap the one-tap login "
+                     "button to link your own Telegram account, so links to "
+                     "private channels **you** are a member of can be mirrored.",
+                     "No phone number or code is needed; 2FA password only if "
+                     "your account has it."]
         await safe_edit(event, ui.card("🔗 **Account linking**", lines,
                                        "Commands: `/link` · `/unlink`"),
                         buttons=back)
@@ -3374,7 +3380,7 @@ def main() -> None:
         if is_mirror_echo(mid, text, BUSY and (busy_uid is None or busy_uid == uid)):
             return
 
-        # Own-account linking for mirroring private channels (/link, code, …)
+        # Own-account linking for mirroring private channels (/link, password)
         if await login_flow(event, uid, text):
             return
 

@@ -1530,20 +1530,39 @@ async def test_link_engine() -> None:
         await B.login_flow(ev, 111, "/link")
         check("owner /link stays on the main session",
               111 not in B.LOGIN and "owner" in (ev.text or "").lower())
-        B.USER_CLIENTS[222] = own
-        check("phone validation",
-              B._phone_ok("+251912345678") and not B._phone_ok("hello"))
+        B.LOGIN = {222: {"step": "password"}}
+        check("password input is masked in logs",
+              B.masked_log_text(222, "s3cret") == "<password input>")
+        B.LOGIN = {}
+        check("/link with phone argument is masked",
+              B.masked_log_text(222, "/link +251900000000") == "/link <hidden>")
 
-        B.USER_CLIENTS = {}
-        ev = FakeEvent(uid=222)
-        await B.login_flow(ev, 222, "/link")
-        check("non-owner /link asks for phone",
-              222 in B.LOGIN and B.LOGIN[222].get("step") == "phone"
-              and "phone" in (ev.text or "").lower())
+        called = {}
+
+        async def fake_qr(ev, uid):
+            called[uid] = True
+            B.LOGIN[uid] = {"step": "qr"}
+            await ev.respond("tap Approve login in Telegram")
+            return True
+
+        old_qr = B._begin_qr_login
+        B._begin_qr_login = fake_qr
+        try:
+            B.USER_CLIENTS = {}
+            ev = FakeEvent(uid=222)
+            await B.login_flow(ev, 222, "/link")
+            check("non-owner /link starts one-tap approval",
+                  called.get(222) and B.LOGIN.get(222, {}).get("step") == "qr")
+            ev = FakeEvent(uid=222)
+            await B.login_flow(ev, 222, "/link +251900000000")
+            check("phone argument points to the approval button",
+                  "no phone number is needed" in (ev.text or "").lower())
+        finally:
+            B._begin_qr_login = old_qr
         B.USER_CLIENTS[222] = own
         ev = FakeEvent(uid=222)
         await B.login_flow(ev, 222, "/link")
-        check("linked user /link without phone shows status",
+        check("linked user /link shows status",
               "linked as" in (ev.text or "").lower())
         B.LOGIN = {}
         ev = FakeEvent(uid=222)
