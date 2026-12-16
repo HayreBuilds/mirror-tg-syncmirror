@@ -56,13 +56,23 @@ step. `/menu`, `/status`, `/jobs`, `/settings` open the cards directly.
 | key | meaning |
 |---|---|
 | `BOT_TOKEN` / `BOT_UI_TOKEN` | this bot's token |
-| `ALLOWED_USERS` | comma-separated numeric ids allowed to use it |
+| `ALLOWED_USERS` | comma-separated numeric ids allowed to use it (seed) |
+| `OWNER_ID` | the owner who can add/remove allowed people |
 | `DEFAULT_TARGET` | destination pre-filled by the button |
 | `DEFAULT_TOPIC` | forum topic pre-filled (2 = Machine Learning) |
 | `BOT_UI_SESSION` | session file name for the running bot |
 
-Anyone not in `ALLOWED_USERS` is refused — and shown their own id so the owner
-can add it.
+Anyone not allowed is refused and shown their own id; the owner also gets a
+one-tap **Allow** button in DM. The allowlist is managed inside the bot:
+
+* `/allow` — access panel with Remove buttons and pending requests
+* `/allow add 123456789` (or `@username`, or reply to a message with
+  `/allow add`)
+* `/allow remove 123456789`
+
+Changes apply immediately and are saved in `allowlist.json` (gitignored), so
+they survive restarts. The owner can never be removed. `ALLOWED_USERS` in
+`.env` stays the seed list.
 
 ## Notes
 

@@ -412,6 +412,7 @@ def kb_settings(dedupe: bool):
                        b"set:dedupe")],
         [Button.inline("🧵 Topic", b"topic:def"),
          Button.inline("🎯 Destination", b"tgt:other")],
+        [Button.inline("🔐 Access list", b"alw:list")],
         [Button.inline("🏠 Menu", b"menu:home")],
     ]
 

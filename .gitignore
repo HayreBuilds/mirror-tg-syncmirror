@@ -8,6 +8,8 @@ bot_ui_history.jsonl
 bot_ui_resume.json
 bot_ui_seen.json
 bot_ui_settings.json
+allowlist.json
+allowlist.json.tmp
 cache/
 backups/
 .DS_Store

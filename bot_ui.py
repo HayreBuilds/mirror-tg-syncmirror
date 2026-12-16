@@ -86,6 +86,131 @@ def dedupe_on() -> bool:
     return os.environ.get("DEDUPE_AFTER_JOB", "1") != "0"
 
 
+# ---------------------------------------------------------------- allowlist --
+# The owner can add and remove people from inside the bot. ALLOWED_USERS in
+# .env is only the seed; changes are saved here and survive restarts.
+ALLOW_FILE = HERE / "allowlist.json"
+OWNER_IDS: set[int] = set()
+
+
+def _id_set(raw) -> set[int]:
+    """Parse ids from a list or a comma/semicolon string."""
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = str(raw or "").replace(";", ",").split(",")
+    out = set()
+    for part in parts:
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            out.add(int(part))
+    return out
+
+
+def load_allowlist() -> dict:
+    try:
+        data = json.loads(ALLOW_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    names: dict[int, str] = {}
+    for k, v in (data.get("names") or {}).items():
+        try:
+            names[int(k)] = str(v)[:80]
+        except (TypeError, ValueError):
+            continue
+    pending: dict[int, float] = {}
+    for k, v in (data.get("pending") or {}).items():
+        try:
+            pending[int(k)] = float(v)
+        except (TypeError, ValueError):
+            continue
+    return {
+        "users": sorted(_id_set(data.get("users"))),
+        "denied": sorted(_id_set(data.get("denied"))),
+        "names": names,
+        "pending": pending,
+    }
+
+
+def save_allowlist() -> None:
+    payload = {
+        "users": sorted(set(ALLOW["users"])),
+        "denied": sorted(set(ALLOW["denied"])),
+        "names": {str(k): v for k, v in ALLOW["names"].items()},
+        "pending": {str(k): v for k, v in ALLOW["pending"].items()},
+    }
+    try:
+        tmp = ALLOW_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(ALLOW_FILE)
+    except Exception as e:
+        print(f"[allow] save failed: {type(e).__name__}: {e}", flush=True)
+
+
+ALLOW: dict = load_allowlist()
+
+
+def is_owner(uid: int) -> bool:
+    return int(uid or 0) in OWNER_IDS
+
+
+def refresh_allowlist() -> set[int]:
+    """Rebuild the live set: env seed + saved users − removed, plus owner."""
+    allowed = (_id_set(os.environ.get("ALLOWED_USERS"))
+               | set(ALLOW["users"])) - set(ALLOW["denied"])
+    allowed |= set(OWNER_IDS)
+    CFG["allowed"] = allowed
+    return allowed
+
+
+def allow_add(uid: int, name: str = "") -> bool:
+    """Allow one person. True when they were not allowed before."""
+    uid = int(uid or 0)
+    if uid <= 0:
+        return False
+    new = uid not in (CFG.get("allowed") or set())
+    ALLOW["users"] = sorted(set(ALLOW["users"]) | {uid})
+    ALLOW["denied"] = [u for u in ALLOW["denied"] if u != uid]
+    ALLOW["pending"].pop(uid, None)
+    if name:
+        ALLOW["names"][uid] = name[:80]
+    refresh_allowlist()
+    save_allowlist()
+    return new
+
+
+def allow_remove(uid: int) -> bool:
+    """Remove one person. The owner can never be removed."""
+    uid = int(uid or 0)
+    if uid <= 0 or uid in OWNER_IDS:
+        return False
+    was_allowed = uid in (CFG.get("allowed") or set())
+    ALLOW["users"] = [u for u in ALLOW["users"] if u != uid]
+    if uid not in ALLOW["denied"]:
+        ALLOW["denied"] = sorted(set(ALLOW["denied"]) | {uid})
+    ALLOW["names"].pop(uid, None)
+    ALLOW["pending"].pop(uid, None)
+    refresh_allowlist()
+    save_allowlist()
+    return was_allowed
+
+
+def allow_pending(uid: int, name: str = "") -> bool:
+    """Remember someone who asked for access. True when this is new."""
+    uid = int(uid or 0)
+    if uid <= 0:
+        return False
+    new = uid not in ALLOW["pending"]
+    ALLOW["pending"][uid] = time.time()
+    if name:
+        ALLOW["names"][uid] = name[:80]
+    if new:
+        save_allowlist()
+    return new
+
+
 def target_label(st: dict) -> tuple[str, bool, bool]:
     """(name, is_other_person, is_saved) for cards."""
     ref = str(st.get("target_ref") or "").strip()
@@ -212,21 +337,25 @@ UPD_OFFSET: int | None = None  # Bot API getUpdates offset
 # --------------------------------------------------------------------- config --
 
 def cfg() -> dict:
+    global OWNER_IDS
     mirror.load_env()
-    allowed = set()
-    for part in os.environ.get("ALLOWED_USERS", "").replace(";", ",").split(","):
-        part = part.strip()
-        if part.lstrip("-").isdigit():
-            allowed.add(int(part))
-    return {
+    OWNER_IDS = _id_set(os.environ.get("OWNER_ID"))
+    if not OWNER_IDS:
+        # Backwards compatible: before OWNER_ID existed the first allowed id
+        # was the owner.
+        OWNER_IDS = _id_set(os.environ.get("ALLOWED_USERS"))
+    data = {
         "api_id": int(os.environ["API_ID"]),
         "api_hash": os.environ["API_HASH"],
         "token": os.environ.get("BOT_UI_TOKEN") or os.environ.get("BOT_TOKEN", ""),
         "session": os.environ.get("BOT_UI_SESSION", "bot_ui"),
-        "allowed": allowed,
+        "allowed": set(),
         "target": os.environ.get("DEFAULT_TARGET", "").strip(),
         "topic": int(os.environ["DEFAULT_TOPIC"]) if os.environ.get("DEFAULT_TOPIC", "").strip().isdigit() else None,
     }
+    CFG.update(data)
+    refresh_allowlist()
+    return CFG
 
 
 SELF_VALUES = {"", "self", "here", "chat", "this", "@self", "@here", "@chat"}
@@ -421,7 +550,146 @@ def bot_api(method: str, params: dict) -> dict:
 
 
 def is_allowed(uid: int, allowed: set[int]) -> bool:
+    if is_owner(uid):
+        return True
     return not allowed or uid in allowed
+
+
+def allow_card() -> tuple[str, list]:
+    """The owner's access panel: allowed people, pending requests, buttons."""
+    owner = ", ".join(f"`{u}`" for u in sorted(OWNER_IDS)) or "not set"
+    allowed = set(CFG.get("allowed") or set())
+    users = sorted(u for u in allowed if u not in OWNER_IDS)
+    pending = sorted(u for u in ALLOW["pending"] if u not in allowed)
+    rows = [f"👑 **Owner** · {owner}", ""]
+    if users:
+        rows.append(f"✅ **Allowed** · {len(users)}")
+        for u in users:
+            nm = ALLOW["names"].get(u)
+            rows.append(f"• `{u}`" + (f" · {ui.clip(nm, 28)}" if nm else ""))
+    else:
+        rows.append("✅ **Allowed** · only the owner")
+    if pending:
+        rows += ["", f"🕓 **Asked for access** · {len(pending)}"]
+        for u in pending[:8]:
+            nm = ALLOW["names"].get(u)
+            rows.append(f"• `{u}`" + (f" · {ui.clip(nm, 28)}" if nm else ""))
+    buttons: list[list[Button]] = []
+    for u in users[:10]:
+        buttons.append([Button.inline(f"➖ Remove {u}",
+                                      f"alw:rm:{u}".encode())])
+    for u in pending[:8]:
+        buttons.append([
+            Button.inline(f"✅ Allow {u}", f"alw:add:{u}".encode()),
+            Button.inline(f"🚫 Ignore {u}", f"alw:no:{u}".encode())])
+    buttons.append([Button.inline("🔄 Refresh", b"alw:list"),
+                    Button.inline("🏠 Menu", b"menu:home")])
+    return ui.card("🔐 **Access list**", rows,
+                   "Only you can change this · `/allow add 123456789` · "
+                   "`/allow remove 123456789`"), buttons
+
+
+async def resolve_access_target(event, ref: str) -> tuple[int, str]:
+    """Turn an id, @username or t.me link into (user id, display name)."""
+    ref = (ref or "").strip()
+    if ref.lstrip("-").isdigit():
+        return int(ref), ""
+    ent = None
+    try:
+        ent = await event.client.get_entity(ref)
+    except Exception:
+        return 0, ""
+    uid = int(getattr(ent, "id", 0) or 0)
+    if not uid:
+        return 0, ""
+    name = " ".join(x for x in (getattr(ent, "first_name", "") or "",
+                                getattr(ent, "last_name", "") or "") if x)
+    name = name or getattr(ent, "username", "") or ""
+    return uid, name
+
+
+async def notify_access_request(client, uid: int, name: str) -> None:
+    """DM the owner one-tap allow/ignore buttons for a refused person."""
+    now = time.time()
+    if now - _ACCESS_NOTIFIED.get(uid, 0) < 1800:
+        return
+    _ACCESS_NOTIFIED[uid] = now
+    who = f"{ui.clip(name, 32)} · `{uid}`" if name else f"`{uid}`"
+    text = ui.card("🔐 **Access request**",
+                   [who, "Tapped the bot and was refused."],
+                   "Allow them with one tap, or ignore.")
+    buttons = [[Button.inline("✅ Allow", f"alw:add:{uid}".encode()),
+                Button.inline("🚫 Ignore", f"alw:no:{uid}".encode())],
+               [Button.inline("🔐 Access list", b"alw:list")]]
+    for owner in sorted(OWNER_IDS):
+        try:
+            await client.send_message(owner, text, buttons=buttons)
+        except Exception as e:
+            print(f"[allow] owner notify failed: {type(e).__name__}: {e}",
+                  flush=True)
+
+
+_ACCESS_NOTIFIED: dict[int, float] = {}
+
+
+async def allow_command(event, uid: int, text: str) -> None:
+    """Owner-only /allow: show the list or add/remove one person."""
+    if not is_owner(uid):
+        await event.respond("🔐 Only the owner can manage access.")
+        return
+    args = (text or "").split()[1:]
+    sub = args[0].lower() if args else ""
+    verbs = ("add", "allow", "remove", "rm", "del", "deny")
+    ref = ""
+    if sub in verbs and len(args) > 1:
+        ref = args[1]
+    elif sub and sub not in ("list", "show", "panel") and len(args) == 1:
+        ref = args[0]
+        sub = "add"
+    target, name = 0, ""
+    if ref:
+        target, name = await resolve_access_target(event, ref)
+    elif sub in verbs:
+        reply_to = getattr(getattr(event, "message", None),
+                           "reply_to_msg_id", None)
+        if reply_to:
+            try:
+                reply = await event.get_reply_message()
+            except Exception:
+                reply = None
+            if reply is not None and reply.sender_id:
+                target = int(reply.sender_id)
+                sender = getattr(reply, "sender", None)
+                name = " ".join(x for x in (
+                    getattr(sender, "first_name", "") or "",
+                    getattr(sender, "last_name", "") or "") if x)
+    if ref or target:
+        if not target:
+            await event.respond(ui.error_card(
+                "Cannot find that user", f"`{ref}`",
+                "Send a numeric id, `@username`, or reply to their message "
+                "with `/allow add`."))
+            return
+        if sub in ("remove", "rm", "del", "deny"):
+            if target in OWNER_IDS:
+                await event.respond(ui.error_card(
+                    "Owner stays allowed", f"`{target}`",
+                    "The owner can never be removed."))
+            elif allow_remove(target):
+                await event.respond(
+                    f"🚫 Removed `{target}` from the allowlist.")
+            else:
+                await event.respond(f"`{target}` was not on the list.")
+        else:
+            added = allow_add(target, name)
+            who = f"`{target}`" + (f" · {ui.clip(name, 32)}" if name else "")
+            await event.respond(
+                ("✅ Allowed " if added else "✅ Already allowed ") + who)
+        card, buttons = allow_card()
+        await event.respond(card, buttons=buttons)
+        return
+    card, buttons = allow_card()
+    await event.respond(card, buttons=buttons)
 
 
 def is_mirror_echo(mid: int, text: str, busy: bool) -> bool:
@@ -661,6 +929,7 @@ CMD_DESC = {
     "forget": "remove a saved fact",
     "help": "how the bot works",
     "menu": "the main menu",
+    "allow": "who may use this bot: add or remove people",
 }
 
 CMD_GROUPS = [
@@ -708,6 +977,7 @@ CMD_GROUPS = [
         ("🧩", "Prompts", "prompts"),
         ("🧾", "Jobs", "jobs"),
         ("⚙️", "Settings", "settings"),
+        ("🔐", "Access", "allow"),
         ("⚡", "Mirror", "mirror"),
         ("✖️", "Cancel", "cancel"),
         ("🔄", "Reset chat", "reset"),
@@ -1012,6 +1282,13 @@ async def run_command_button(event, name: str) -> None:
     if name == "settings":
         text, buttons = settings_payload()
         await safe_edit(event, text, buttons=list(buttons) + back)
+        return
+    if name == "allow":
+        if not is_owner(uid):
+            await event.answer("Only the owner can manage access", alert=True)
+            return
+        card, buttons = allow_card()
+        await safe_edit(event, card, buttons=buttons)
         return
     if name == "discover":
         await event.answer("Scanning now…")
@@ -2545,8 +2822,24 @@ def main() -> None:
               f"msg={mid}: {text[:110]!r} "
               f"step={SESSIONS.get(uid, {}).get('step', '-')}", flush=True)
         if not is_allowed(uid, CFG["allowed"]):
-            await event.respond(f"⛔ Not authorized.\nYour id: `{uid}`\n"
-                                "Ask the owner to add it to ALLOWED_USERS.")
+            name = ""
+            try:
+                sender = await event.get_sender()
+                name = " ".join(x for x in (
+                    getattr(sender, "first_name", "") or "",
+                    getattr(sender, "last_name", "") or "") if x) or (
+                    getattr(sender, "username", "") or "")
+            except Exception:
+                pass
+            allow_pending(uid, name)
+            try:
+                await event.respond(
+                    f"⛔ Not authorized.\nYour id: `{uid}`\n"
+                    "I let the owner know — they can add you with one tap.")
+            except Exception:
+                pass
+            asyncio.create_task(notify_access_request(
+                event.client, uid, name))
             return
 
         # A post the mirror put into this chat is not a command. Never answer
@@ -2618,6 +2911,9 @@ def main() -> None:
             return
         if cmd == "/help":
             await event.respond(ui.help_card(), buttons=ui.kb_help())
+            return
+        if cmd in ("/allow", "/access", "/users"):
+            await allow_command(event, uid, text)
             return
         if cmd in ("/commands", "/cmds", "/cmd"):
             await event.respond(commands_home_text(),
@@ -2809,6 +3105,41 @@ def main() -> None:
             await event.answer("Not authorized", alert=True)
             return
         data = event.data.decode()
+        if data.startswith("alw:"):
+            if not is_owner(uid):
+                await event.answer("Only the owner can change access",
+                                   alert=True)
+                return
+            parts = data.split(":")
+            action = parts[1] if len(parts) > 1 else "list"
+            arg = parts[2] if len(parts) > 2 else ""
+            if action == "add" and arg.isdigit():
+                target = int(arg)
+                allow_add(target, ALLOW["names"].get(target, ""))
+                await event.answer(f"Allowed {target}")
+            elif action == "rm" and arg.isdigit():
+                target = int(arg)
+                if target in OWNER_IDS:
+                    await event.answer("The owner can never be removed",
+                                       alert=True)
+                    return
+                if allow_remove(target):
+                    await event.answer(f"Removed {target}")
+                else:
+                    await event.answer("Not on the list")
+            elif action == "no" and arg.isdigit():
+                target = int(arg)
+                ALLOW["pending"].pop(target, None)
+                save_allowlist()
+                await event.answer("Ignored")
+            else:
+                await event.answer()
+            try:
+                card, buttons = allow_card()
+                await safe_edit(event, card, buttons=buttons)
+            except Exception:
+                pass
+            return
         if data.startswith("cmd:"):
             parts = data.split(":")
             if len(parts) == 2 and parts[1] == "home":
@@ -3129,7 +3460,7 @@ def main() -> None:
                   flush=True)
             asyncio.create_task(watch_session())
         try:
-            assistant.register(client, lambda: WORKER, sorted(CFG["allowed"]))
+            assistant.register(client, lambda: WORKER, sorted(OWNER_IDS))
         except Exception as e:
             print(f"[ai] register failed: {type(e).__name__}: {e}", flush=True)
         try:
@@ -3146,6 +3477,7 @@ def main() -> None:
                   flush=True)
         print(f"Bot @{me.username} is listening.")
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
+        print(f"Owner: {sorted(OWNER_IDS) or '(none)'} · allowlist: {len(ALLOW['users'])} added", flush=True)
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
         asyncio.create_task(watchdog())
         asyncio.create_task(inbox_recovery())

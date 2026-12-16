@@ -104,8 +104,10 @@ class FakeEvent:
         self.text: str | None = None
         self.buttons = None
         self.answers: list[str] = []
+        self.responses: list[str] = []
 
     async def respond(self, text, buttons=None, **_kw):
+        self.responses.append(text)
         self.text = text
         self.buttons = buttons
         return self
@@ -938,7 +940,9 @@ def test_event_answer() -> None:
 
 async def test_conversation() -> None:
     print("\n\033[1mconversation memory\033[0m")
-    ref = "-1002943630631"
+    # A synthetic source keeps the timeline deterministic as the live class
+    # group accumulates newer posts during the day.
+    ref = "sim-conv-ref"
     old_sources = A.SET.get("class_sources")
     A.SET["class_sources"] = [ref]
     now = time.time()
@@ -1393,6 +1397,90 @@ async def test_feed_separation() -> None:
         A.resolve_target_ref = old_resolve
 
 
+async def test_access() -> None:
+    """The owner can add and remove allowed people; changes persist."""
+    print("\n\033[1maccess list\033[0m")
+    old_file, old_allow, old_cfg = B.ALLOW_FILE, B.ALLOW, dict(B.CFG)
+    old_owners = set(B.OWNER_IDS)
+    old_env = os.environ.get("ALLOWED_USERS")
+    temp = TMP / f"simulate-allow-{os.getpid()}.json"
+    try:
+        temp.unlink(missing_ok=True)
+        B.ALLOW_FILE = temp
+        B.OWNER_IDS = {111}
+        B.ALLOW = {"users": [], "denied": [], "names": {}, "pending": {}}
+        B.CFG = {}
+        os.environ["ALLOWED_USERS"] = "111"
+        B.refresh_allowlist()
+        check("owner is always allowed", B.is_allowed(111, set()))
+        check("unknown user is refused",
+              not B.is_allowed(222, B.CFG["allowed"]))
+
+        ev = FakeEvent(uid=222)
+        await B.allow_command(ev, 222, "/allow add 222")
+        check("non-owner cannot change the list",
+              "Only the owner" in (ev.text or ""))
+
+        ev = FakeEvent(uid=111)
+        await B.allow_command(ev, 111, "/allow add 222")
+        said = "\n".join(ev.responses)
+        check("owner adds a user",
+              "✅ Allowed `222`" in said
+              and B.is_allowed(222, B.CFG["allowed"]),
+              (ev.responses or [""])[0].splitlines()[0])
+        saved = B.load_allowlist()
+        check("add is persisted to disk", 222 in saved["users"])
+        B.ALLOW = saved
+        B.refresh_allowlist()
+        check("added user stays allowed after reload",
+              B.is_allowed(222, B.CFG["allowed"]))
+
+        ev = FakeEvent(uid=222)
+        await B.allow_command(ev, 222, "/allow remove 111")
+        check("removal is owner-only", "Only the owner" in (ev.text or ""))
+
+        ev = FakeEvent(uid=111)
+        await B.allow_command(ev, 111, "/allow remove 111")
+        said = "\n".join(ev.responses)
+        check("owner cannot be removed",
+              "never be removed" in said and 111 not in B.ALLOW["denied"])
+        check("owner stays allowed", B.is_allowed(111, B.CFG["allowed"]))
+
+        ev = FakeEvent(uid=111)
+        await B.allow_command(ev, 111, "/allow remove 222")
+        check("owner removes a user", "Removed" in "\n".join(ev.responses),
+              (ev.responses or [""])[0].splitlines()[0])
+        check("removed user is refused",
+              not B.is_allowed(222, B.CFG["allowed"]))
+        check("removal is persisted",
+              222 in B.load_allowlist()["denied"])
+
+        B.allow_pending(333, "someone")
+        card, buttons = B.allow_card()
+        data = ""
+        for row in buttons:
+            for b in row:
+                data += (getattr(getattr(b, "type", None), "data", b"")
+                         or b"").decode(errors="ignore")
+        check("pending request shown with one-tap allow",
+              "333" in card and "alw:add:333" in data)
+        B.allow_add(333, "someone")
+        card, buttons = B.allow_card()
+        check("adding a pending person clears the request",
+              333 not in B.ALLOW["pending"] and "333" in card)
+    finally:
+        B.ALLOW_FILE, B.ALLOW, B.CFG = old_file, old_allow, old_cfg
+        B.OWNER_IDS = old_owners
+        if old_env is None:
+            os.environ.pop("ALLOWED_USERS", None)
+        else:
+            os.environ["ALLOWED_USERS"] = old_env
+        try:
+            temp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 async def test_mirror_echo() -> None:
     """Mirror posts landing in the bot's own DM must never be answered."""
     B.MIRROR_POSTED.clear()
@@ -1440,6 +1528,7 @@ async def main() -> int:
     await test_orchestrator()
     await test_smart_plan()
     await test_feed_separation()
+    await test_access()
     await test_mirror_echo()
     if args.rag:
         await test_rag()
