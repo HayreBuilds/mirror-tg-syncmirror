@@ -1608,6 +1608,11 @@ async def test_link_engine() -> None:
                   'type="password"' in page_html
                   and 'autocapitalize="off"' in page_html
                   and "Link account" in page_html)
+            check("PC page API calls stay under the token path",
+                  'const base = "/link/"' in page_html
+                  and 'fetch(base + "state"' in page_html
+                  and 'fetch(base + "password"' in page_html
+                  and 'base + "qr.png' in page_html)
             tok_text, _ = B._qr_card(qr, 222, "tok1")
             check("QR card points to the PC password page",
                   "http://127.0.0.1:" in tok_text)

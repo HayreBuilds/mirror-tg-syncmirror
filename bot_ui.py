@@ -565,6 +565,7 @@ LINK_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 The password is only sent to the bot on this computer.</p>
 <script>
 const token = "__TOKEN__";
+const base = "/link/" + encodeURIComponent(token) + "/";
 const qrbox = document.getElementById("qrbox");
 const pwbox = document.getElementById("pwbox");
 const qr = document.getElementById("qr");
@@ -583,7 +584,7 @@ form.addEventListener("submit", async (e) => {
   if (!pw.value) { msg.textContent = "Enter your password."; return; }
   send.disabled = true;
   try {
-    const r = await fetch("password", {method: "POST",
+    const r = await fetch(base + "password", {method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({password: pw.value})});
     const d = await r.json();
@@ -604,13 +605,13 @@ form.addEventListener("submit", async (e) => {
 });
 async function refresh() {
   try {
-    const r = await fetch("state", {cache: "no-store"});
+    const r = await fetch(base + "state", {cache: "no-store"});
     const s = await r.json();
     const step = s.step;
     qrbox.hidden = step !== "qr";
     pwbox.hidden = step !== "password";
     if (step === "qr") {
-      qr.src = "qr.png?t=" + Date.now();
+      qr.src = base + "qr.png?t=" + Date.now();
       if (last !== "qr") msg.textContent = "";
     } else if (step === "password") {
       hint.textContent = s.hint ? "Password hint: " + s.hint : "";
@@ -805,7 +806,9 @@ async def start_user_session(uid: int, meta: dict):
         return None
     c = TelegramClient(StringSession(sess), CFG["api_id"], CFG["api_hash"],
                        connection_retries=5, retry_delay=2,
-                       request_retries=5, timeout=30)
+                       request_retries=5, timeout=30,
+                       device_model="SyncMirror", system_version="Linux",
+                       app_version="SyncMirror bot")
     try:
         await asyncio.wait_for(c.connect(), 30)
         if not await asyncio.wait_for(c.is_user_authorized(), 20):
@@ -940,7 +943,9 @@ async def _begin_qr_login(event, uid: int) -> bool:
     await _close_login(uid)
     c = TelegramClient(StringSession(), CFG["api_id"], CFG["api_hash"],
                        connection_retries=5, retry_delay=2,
-                       request_retries=5, timeout=30)
+                       request_retries=5, timeout=30,
+                       device_model="SyncMirror", system_version="Linux",
+                       app_version="SyncMirror bot")
     try:
         await asyncio.wait_for(c.connect(), 30)
         qr = await asyncio.wait_for(c.qr_login(), 45)
@@ -3769,7 +3774,10 @@ def main() -> None:
     load_seen()
     client = TelegramClient(CFG["session"], CFG["api_id"], CFG["api_hash"],
                             connection_retries=15, retry_delay=3,
-                            request_retries=15, timeout=30)
+                            request_retries=15, timeout=30,
+                            device_model="SyncMirror",
+                            system_version="Linux",
+                            app_version="SyncMirror bot")
 
     @client.on(events.NewMessage(incoming=True))
     async def on_message(event):
