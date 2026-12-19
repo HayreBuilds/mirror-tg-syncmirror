@@ -365,6 +365,8 @@ UPD_OFFSET: int | None = None  # Bot API getUpdates offset
 # the mirror control panel; the human-DM assistant engine stays on WORKER.
 USER_SESSIONS_FILE = HERE / "user_sessions.json"
 USER_CLIENTS: dict[int, TelegramClient] = {}
+_USER_LOCKS: dict[int, asyncio.Lock] = {}
+_RECONNECT_TASKS: dict[int, asyncio.Task] = {}
 LOGIN: dict[int, dict] = {}
 LINK_WEB: dict[str, int] = {}        # web login token -> allowed uid
 LINK_LOOP: asyncio.AbstractEventLoop | None = None
@@ -401,6 +403,24 @@ def save_user_sessions() -> None:
 
 def linked_info(uid: int) -> dict | None:
     return USER_ACCOUNTS.get(str(int(uid or 0)))
+
+
+def _client_ready(client) -> bool:
+    """True when a client is usable; test doubles without is_connected pass."""
+    if client is None:
+        return False
+    try:
+        check = getattr(client, "is_connected", None)
+        if callable(check):
+            return bool(check())
+    except Exception:
+        return False
+    return True
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    return "AuthKey" in name or "Unauthorized" in name
 
 
 def client_for_uid(uid: int, fallback=None):
@@ -805,12 +825,12 @@ async def start_user_session(uid: int, meta: dict):
     if not sess:
         return None
     c = TelegramClient(StringSession(sess), CFG["api_id"], CFG["api_hash"],
-                       connection_retries=5, retry_delay=2,
-                       request_retries=5, timeout=30,
+                       connection_retries=15, retry_delay=3,
+                       request_retries=15, timeout=30,
                        device_model="SyncMirror", system_version="Linux",
                        app_version="SyncMirror bot")
     try:
-        await asyncio.wait_for(c.connect(), 30)
+        await asyncio.wait_for(c.connect(), 60)
         if not await asyncio.wait_for(c.is_user_authorized(), 20):
             await c.disconnect()
             return None
@@ -860,6 +880,67 @@ async def restore_user_sessions() -> None:
         except Exception as e:
             print(f"[link] restored {uid} (get_me failed: "
                   f"{type(e).__name__})", flush=True)
+
+
+async def ensure_user_client(uid: int, fallback=None):
+    """Return a connected client for this user, reconnecting if needed.
+
+    Telethon gives up its automatic reconnect loop after a long network
+    outage. A cached client can therefore remain in USER_CLIENTS while
+    disconnected; reconnecting it lazily (and from the watchdog) restores
+    linked sessions without forcing users to /link again. Never raises
+    SystemExit, so it is safe to call from background tasks.
+    """
+    uid = int(uid or 0)
+    if not uid or uid in _owners():
+        if TARGET_ENGINE != "user":
+            return WORKER or fallback
+        return WORKER
+    own = USER_CLIENTS.get(uid)
+    if own is not None and _client_ready(own):
+        return own
+    meta = USER_ACCOUNTS.get(str(uid))
+    if meta is None:
+        if own is not None:
+            USER_CLIENTS.pop(uid, None)
+        if TARGET_ENGINE != "user":
+            return fallback
+        return None
+    lock = _USER_LOCKS.get(uid)
+    if lock is None:
+        lock = _USER_LOCKS[uid] = asyncio.Lock()
+    async with lock:
+        own = USER_CLIENTS.get(uid)
+        if own is not None and _client_ready(own):
+            return own
+        if own is not None:
+            USER_CLIENTS.pop(uid, None)
+            try:
+                await own.disconnect()
+            except Exception:
+                pass
+        print(f"[link] reconnecting user session {uid}", flush=True)
+        try:
+            c = await start_user_session(uid, meta)
+        except Exception as e:
+            print(f"[link] reconnect {uid} failed: "
+                  f"{type(e).__name__}: {e}", flush=True)
+            if _is_auth_error(e):
+                if USER_ACCOUNTS.pop(str(uid), None) is not None:
+                    save_user_sessions()
+            if TARGET_ENGINE != "user":
+                return fallback
+            return None
+        if c is None:
+            print(f"[link] stored session for {uid} is no longer authorized; "
+                  "removing", flush=True)
+            if USER_ACCOUNTS.pop(str(uid), None) is not None:
+                save_user_sessions()
+            if TARGET_ENGINE != "user":
+                return fallback
+            return None
+        print(f"[link] reconnected user session {uid}", flush=True)
+        return c
 
 
 class UserSessionOffline(SystemExit):
@@ -1329,7 +1410,7 @@ async def resolve_bot_chat(client):
 async def resolve_default(client, event):
     """Default destination: a configured chat, or the requester's bot chat."""
     val = (CFG.get("target") or "").strip()
-    eng = engine(event)
+    eng = await ready_engine(event)
     if val.lower() in SELF_VALUES:
         if eng is not None:
             ent = await resolve_bot_chat(eng)
@@ -1376,6 +1457,78 @@ def engine(event):
             "Your user session is offline right now, so I cannot read or "
             "mirror that link. Reconnect the account and try again.")
     return WORKER
+
+
+async def ready_engine(event):
+    """Async engine(event): reconnects a stale linked session before use."""
+    uid = int(getattr(event, "sender_id", 0) or 0)
+    if uid and uid not in _owners():
+        if TARGET_ENGINE != "user":
+            return (await ensure_user_client(uid, fallback=event.client)
+                    or event.client)
+        had_link = (uid in USER_CLIENTS or str(uid) in USER_ACCOUNTS)
+        own = await ensure_user_client(uid, fallback=None)
+        if own is not None:
+            return own
+        if not had_link:
+            raise UserSessionOffline(
+                "Link your own Telegram account first: send /link in this "
+                "chat. Then the mirror can read the private channels and "
+                "groups you are a member of and copy as you (one-time; it "
+                "survives restarts).")
+        if str(uid) not in USER_ACCOUNTS:
+            raise UserSessionOffline(
+                "Your linked Telegram session is no longer authorized. "
+                "Send /link to reconnect your account, then resend the link.")
+        raise UserSessionOffline(
+            "Your linked Telegram session is offline right now (network). "
+            "I will reconnect it automatically; try again in a moment.")
+    if TARGET_ENGINE != "user":
+        return WORKER or event.client
+    if WORKER is None:
+        raise UserSessionOffline(
+            "Your user session is offline right now, so I cannot read or "
+            "mirror that link. Reconnect the account and try again.")
+    return WORKER
+
+
+async def _reconnect_user_bg(uid: int) -> None:
+    try:
+        await ensure_user_client(uid, fallback=None)
+    except Exception as e:
+        print(f"[link] watchdog reconnect {uid} failed: "
+              f"{type(e).__name__}: {e}", flush=True)
+    finally:
+        _RECONNECT_TASKS.pop(uid, None)
+
+
+async def user_watchdog() -> None:
+    """Reconnect linked per-user clients after a network outage."""
+    while True:
+        await asyncio.sleep(30)
+        uids: set[int] = set()
+        for key in list(USER_ACCOUNTS):
+            try:
+                uid = int(key)
+            except (TypeError, ValueError):
+                continue
+            if uid not in _owners():
+                uids.add(uid)
+        for uid in list(USER_CLIENTS):
+            if uid not in _owners():
+                uids.add(uid)
+        for uid in uids:
+            own = USER_CLIENTS.get(uid)
+            if own is not None and _client_ready(own):
+                continue
+            task = _RECONNECT_TASKS.get(uid)
+            if task is not None and not task.done():
+                continue
+            _RECONNECT_TASKS[uid] = asyncio.create_task(
+                _reconnect_user_bg(uid))
+        for uid, task in list(_RECONNECT_TASKS.items()):
+            if task.done():
+                _RECONNECT_TASKS.pop(uid, None)
 
 
 def env_value(key: str) -> str:
@@ -2343,7 +2496,7 @@ def parse_any_link(text: str) -> dict | None:
 
 async def check_job(st: dict) -> dict:
     """Re-read source and destination and compare by content (read-only)."""
-    client = client_for_uid(int(st.get("uid") or 0))
+    client = await ensure_user_client(int(st.get("uid") or 0))
     if client is None:
         raise RuntimeError("link a user session to verify private chats")
     source = await resolve(client, st["start"], False)
@@ -2431,7 +2584,7 @@ async def handle_start_link(event, text):
                             "`https://t.me/channel/100`.")
         return
     try:
-        client = engine(event)
+        client = await ready_engine(event)
         entity = await resolve(client, parsed, join=(parsed.get("kind") == "invite"))
         msg = await client.get_messages(entity, ids=parsed["msg"])
     except SystemExit as e:
@@ -2467,7 +2620,7 @@ def ref_of(entity, msg_id: int) -> dict:
 
 async def join_invite(event, parsed):
     try:
-        entity = await resolve(engine(event), parsed, True)
+        entity = await resolve(await ready_engine(event), parsed, True)
     except SystemExit as e:
         await event.respond(f"⚠️ {e}")
         return None
@@ -2732,7 +2885,7 @@ async def quick_start(event, links, target_text=None):
         return
 
     try:
-        client = engine(event)
+        client = await ready_engine(event)
         entity = await resolve(client, first, join=(first.get("kind") == "invite"))
         m = await client.get_messages(entity, ids=first["msg"])
         info = f" ({kind_of(m)} · {human(media_size(m))})" if m else ""
@@ -2830,7 +2983,7 @@ async def handle_end_link(event, text):
             ref = dict(parsed)
             topic = ref.pop("msg", None)
             try:
-                client = engine(event)
+                client = await ready_engine(event)
                 dest = await resolve(client, ref, join=False)
             except (SystemExit, Exception) as e:
                 await event.respond(f"⚠️ Cannot use that destination: "
@@ -2887,13 +3040,13 @@ async def ask_target(event):
 async def handle_target_text(event, text):
     st = SESSIONS[event.sender_id]
     try:
-        client = engine(event)
+        client = await ready_engine(event)
     except SystemExit as e:
         await event.respond(f"⚠️ {e}")
         return
     if text.strip().lower() in {"saved", "me", "myself"}:
         try:
-            target = await engine(event).get_entity("me")
+            target = await client.get_entity("me")
         except (SystemExit, Exception) as e:
             await event.respond(f"⚠️ Cannot open your Saved Messages: "
                                 f"{type(e).__name__}: {e}")
@@ -2941,7 +3094,7 @@ async def handle_target_text(event, text):
             "or `skip` for the default.")
         return
     try:
-        client = engine(event)
+        client = await ready_engine(event)
         if parsed:
             target = await resolve(client, parsed, False)
             ref = chat_key(parsed)
@@ -2996,7 +3149,7 @@ async def show_confirm(event, prefix: str = ""):
     st = SESSIONS[event.sender_id]
     span = st["end"] - st["start"]["msg"] + 1
     try:
-        src_ent = await resolve(engine(event), st["start"], False)
+        src_ent = await resolve(await ready_engine(event), st["start"], False)
         st["protected"] = bool(getattr(src_ent, "noforwards", False))
     except (SystemExit, Exception):
         pass
@@ -3008,7 +3161,7 @@ async def show_confirm(event, prefix: str = ""):
         long_caps = 0
     else:
         try:
-            client = engine(event)
+            client = await ready_engine(event)
             source = await resolve(client, st["start"], False)
             ids = list(range(st["start"]["msg"], st["end"] + 1))
             budget = max(CALL_TIMEOUT, 20 * (len(ids) // 100 + 1))
@@ -3139,13 +3292,14 @@ async def run_job(client, st, status):
     botc = client                      # the daemon client is the bot account
     uid = int(st.get("uid") or 0)
     if uid and uid not in _owners():
-        own = USER_CLIENTS.get(uid)
+        own = await ensure_user_client(
+            uid, fallback=None if TARGET_ENGINE == "user" else botc)
         if own is not None:
             client = own
         elif TARGET_ENGINE == "user":
             raise RuntimeError(
-                "This job's linked account is no longer available. Send "
-                "`/link` again, then resend the link.")
+                "This job's linked account is offline or no longer available. "
+                "Send `/link` again if needed, then resend the link.")
         else:
             client = botc
     elif TARGET_ENGINE == "user":
@@ -4447,7 +4601,7 @@ def main() -> None:
             if not cache or not cache["res"]["surplus"]:
                 await event.answer("Nothing to remove", alert=True)
                 return
-            sc = client_for_uid(uid, fallback=event.client)
+            sc = await ensure_user_client(uid, fallback=event.client)
             if sc is None:
                 await event.answer("Link your account with /link first",
                                    alert=True)
@@ -4616,8 +4770,10 @@ def main() -> None:
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
         start_link_web()
         asyncio.create_task(watchdog())
+        asyncio.create_task(user_watchdog())
         asyncio.create_task(inbox_recovery())
-        print("Watchdog: on (45 s ping)", flush=True)
+        print("Watchdog: on (45 s ping); user clients: on (30 s check)",
+              flush=True)
         await client.run_until_disconnected()
 
     asyncio.run(runner())

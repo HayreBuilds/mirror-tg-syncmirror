@@ -1658,6 +1658,87 @@ async def test_link_engine() -> None:
         B.TARGET_ENGINE = old_engine
 
 
+async def test_user_reconnect() -> None:
+    """A disconnected linked session reconnects instead of failing links."""
+    print("\n\033[1muser session reconnect\033[0m")
+    old = (B.USER_CLIENTS, B.USER_ACCOUNTS, B._USER_LOCKS, B._RECONNECT_TASKS,
+           B.start_user_session, B.TARGET_ENGINE, B.OWNER_IDS)
+
+    class FakeClient:
+        def __init__(self, connected=True):
+            self.connected = connected
+            self.disconnected = False
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.disconnected = True
+            self.connected = False
+
+    try:
+        B.TARGET_ENGINE = "user"
+        B.OWNER_IDS = {111}
+        B._USER_LOCKS = {}
+        B._RECONNECT_TASKS = {}
+        B.USER_CLIENTS = {}
+        B.USER_ACCOUNTS = {"222": {"session": "stored"}}
+        dead = FakeClient(False)
+        fresh = FakeClient(True)
+        B.USER_CLIENTS[222] = dead
+        calls = []
+
+        async def fake_start(uid, meta):
+            calls.append(uid)
+            B.USER_CLIENTS[uid] = fresh
+            return fresh
+
+        B.start_user_session = fake_start
+        got = await B.ensure_user_client(222)
+        check("disconnected user client is reconnected on use",
+              got is fresh and calls == [222] and dead.disconnected)
+        got = await B.ensure_user_client(222)
+        check("connected user client is reused",
+              got is fresh and calls == [222])
+
+        dead2 = FakeClient(False)
+        B.USER_CLIENTS[222] = dead2
+        B.USER_ACCOUNTS = {"222": {"session": "stored"}}
+
+        async def fail_start(uid, meta):
+            raise ConnectionError("still offline")
+
+        B.start_user_session = fail_start
+        got = await B.ensure_user_client(222)
+        check("failed reconnect keeps stored session",
+              got is None and "222" in B.USER_ACCOUNTS
+              and 222 not in B.USER_CLIENTS)
+        ev = FakeEvent(uid=222)
+        ev.client = object()
+        try:
+            await B.ready_engine(ev)
+            msg = ""
+        except SystemExit as e:
+            msg = str(e)
+        check("offline linked user gets clear retry message",
+              "offline" in msg.lower())
+
+        B.USER_ACCOUNTS = {}
+        B.USER_CLIENTS = {}
+        ev = FakeEvent(uid=333)
+        ev.client = object()
+        try:
+            await B.ready_engine(ev)
+            msg = ""
+        except SystemExit as e:
+            msg = str(e)
+        check("unlinked user is still asked to /link",
+              "Link your own" in msg)
+    finally:
+        (B.USER_CLIENTS, B.USER_ACCOUNTS, B._USER_LOCKS, B._RECONNECT_TASKS,
+         B.start_user_session, B.TARGET_ENGINE, B.OWNER_IDS) = old
+
+
 async def test_mirror_echo() -> None:
     """Mirror posts landing in the bot's own DM must never be answered."""
     B.MIRROR_POSTED.clear()
@@ -1814,6 +1895,7 @@ async def main() -> int:
     await test_feed_separation()
     await test_access()
     await test_link_engine()
+    await test_user_reconnect()
     await test_mirror_echo()
     await test_mirror_rate_limits()
     if args.rag:
