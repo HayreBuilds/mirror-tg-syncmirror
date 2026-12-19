@@ -347,6 +347,18 @@ def resume_point(st: dict) -> int:
     return max([int(v) for k, v in data.items() if k.startswith(prefix)] or [0])
 
 
+def resume_base_done(resume_from: int, start_id: int, total: int) -> int:
+    """IDs already handled before a resumed run, clamped to the range.
+
+    `resume_from` is the last successful message id. Progress shown in the
+    card must start from there instead of 0, or a resumed job looks like it
+    went back to the beginning.
+    """
+    if not resume_from or not total:
+        return 0
+    return max(0, min(int(total), int(resume_from) - int(start_id) + 1))
+
+
 async def resume_done(key: str) -> None:
     async with RESUME_LOCK:
         data = resume_load()
@@ -3420,8 +3432,9 @@ async def run_job(client, st, status):
     posted_set: set[int] = set()
     rkey = resume_key(st)
     resume_from = resume_point(st)
+    base_done = resume_base_done(resume_from, ids[0], total_est)
     if resume_from:
-        _t(f"resuming after {resume_from}")
+        _t(f"resuming after {resume_from} ({base_done}/{total_est} done)")
 
     async def iter_units():
         """Read the range in windows and yield units in order.
@@ -3458,7 +3471,7 @@ async def run_job(client, st, status):
     ok = True
     t0 = time.time()
     cached: dict[int, object] = {}
-    stats = {"done": 0, "head": "", "last": "", "skipped": 0}
+    stats = {"done": base_done, "head": "", "last": "", "skipped": 0}
     try:
         base_delay = max(0.0, float(os.environ.get("POST_DELAY", "2")))
     except (TypeError, ValueError):
@@ -3785,7 +3798,7 @@ async def run_job(client, st, status):
         return outs
 
     all_units: list[list] = []
-    n = 0
+    n = base_done
     pending: list[list] = []
     batch_size = int(os.environ.get("RELAY_BATCH", "20"))
     it = iter_units()

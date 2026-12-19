@@ -1860,6 +1860,24 @@ async def test_mirror_rate_limits() -> None:
           and time.time() - t0 < 1.0)
 
 
+def test_mirror_resume_progress() -> None:
+    """A resumed job keeps its percentage instead of dropping to 0%."""
+    check("fresh run starts progress at zero",
+          B.resume_base_done(0, 3, 10730) == 0)
+    check("resume progress counts ids already handled",
+          B.resume_base_done(7329, 3, 10730) == 7327)
+    check("resume progress clamps to the range",
+          B.resume_base_done(10732, 3, 10730) == 10730
+          and B.resume_base_done(1, 3, 10730) == 0)
+    done = 7327 + 345
+    card = UI.progress_card({
+        "done": done, "total": 10730,
+        "pct": done * 100 / 10730,
+    })
+    check("resumed progress card shows cumulative percent",
+          "72%" in card and "7,672 / 10,730" in card, card)
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -1898,6 +1916,7 @@ async def main() -> int:
     await test_user_reconnect()
     await test_mirror_echo()
     await test_mirror_rate_limits()
+    test_mirror_resume_progress()
     if args.rag:
         await test_rag()
 
