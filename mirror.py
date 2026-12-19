@@ -210,6 +210,37 @@ def original_name(m) -> str:
 
 
 FAST_CHUNK = 512 * 1024
+# Stay under bot_ui's 600s "no progress" job watchdog: a stalled fallback
+# download should fail its unit and let the next post through, not freeze
+# the whole mirror.
+DOWNLOAD_STALL = max(30, int(os.environ.get("DOWNLOAD_STALL_SECS", "90")))
+DOWNLOAD_ATTEMPTS = max(1, int(os.environ.get("DOWNLOAD_ATTEMPTS", "4")))
+
+
+async def _iter_chunks(client, m, stall: float | None = None, **kwargs):
+    """`client.iter_download` with a per-chunk timeout.
+
+    A dead Telegram stream can otherwise sit in Telethon's internal reconnect
+    loop forever, leaving the whole mirror job stuck on one file. Timing out
+    one chunk lets the caller retry from the last saved byte, or skip the unit.
+    """
+    timeout = float(stall or DOWNLOAD_STALL)
+    it = client.iter_download(m, **kwargs).__aiter__()
+    try:
+        while True:
+            try:
+                chunk = await asyncio.wait_for(it.__anext__(), timeout)
+            except StopAsyncIteration:
+                return
+            yield chunk
+    finally:
+        close = getattr(it, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                pass
+
 
 
 async def fast_download(client, entity, m, dest: Path, expected: int,
@@ -297,8 +328,8 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
                 with open(dest, "r+b") as f:
                     f.seek(pos)
                     need = end - pos
-                    async for chunk in client.iter_download(
-                            m, offset=pos,
+                    async for chunk in _iter_chunks(
+                            client, m, offset=pos,
                             limit=max(1, math.ceil(need / FAST_CHUNK)),
                             chunk_size=FAST_CHUNK, request_size=FAST_CHUNK):
                         if not chunk:
@@ -316,8 +347,12 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
                             break
                 attempts = 0
             except FileReferenceExpiredError:
+                attempts += 1
                 print(f"\n  {label}: file ref expired, refreshing")
-                m = await client.get_messages(entity, ids=m.id)
+                try:
+                    m = await client.get_messages(entity, ids=m.id)
+                except Exception:
+                    pass
                 await asyncio.sleep(1)
             except FloodWaitError as e:
                 print(f"\n  {label}: flood wait {e.seconds}s", flush=True)
@@ -326,6 +361,10 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
                 attempts += 1
                 print(f"\n  {label}: {type(e).__name__}, retry {attempts}")
                 await asyncio.sleep(min(20, 2 + attempts * 2))
+            if attempts >= DOWNLOAD_ATTEMPTS and pos < end:
+                raise RuntimeError(
+                    f"{label}: segment {i} stalled at {pos}/{end} after "
+                    f"{attempts} attempts")
         if pos < end:
             raise RuntimeError(f"{label}: segment {i} incomplete ({pos}/{end})")
 
@@ -360,7 +399,7 @@ async def download_resume(client, entity, m, dest: Path, expected: int, label: s
             print(f"  {label}: resuming at {human(have)}")
         try:
             with open(dest, "ab" if have else "wb") as f:
-                async for chunk in client.iter_download(m, offset=have):
+                async for chunk in _iter_chunks(client, m, offset=have):
                     if not chunk:
                         continue
                     f.write(chunk)

@@ -1860,6 +1860,47 @@ async def test_mirror_rate_limits() -> None:
           and time.time() - t0 < 1.0)
 
 
+async def test_mirror_download_stall() -> None:
+    """A dead download stream times out instead of hanging the whole job."""
+
+    class Hanging:
+        def __init__(self):
+            self.calls = 0
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.calls += 1
+            if self.calls == 1:
+                return b"x"
+            await asyncio.sleep(10)
+            return b"y"
+
+        async def aclose(self):
+            self.closed = True
+
+    class FakeClient:
+        def __init__(self):
+            self.it = Hanging()
+
+        def iter_download(self, _m, **_kw):
+            return self.it
+
+    client = FakeClient()
+    got = []
+    timed_out = False
+    try:
+        async for chunk in M._iter_chunks(client, object(), stall=0.05):
+            got.append(chunk)
+    except asyncio.TimeoutError:
+        timed_out = True
+    check("stalled download chunk raises a timeout",
+          timed_out and got == [b"x"], f"got={got!r}")
+    check("stalled download iterator is closed", client.it.closed)
+
+
 def test_mirror_resume_progress() -> None:
     """A resumed job keeps its percentage instead of dropping to 0%."""
     check("fresh run starts progress at zero",
@@ -1916,6 +1957,7 @@ async def main() -> int:
     await test_user_reconnect()
     await test_mirror_echo()
     await test_mirror_rate_limits()
+    await test_mirror_download_stall()
     test_mirror_resume_progress()
     if args.rag:
         await test_rag()
