@@ -260,15 +260,18 @@ This:
 - disconnects ADB over Wi-Fi/hotspot (USB is left alone),
 - creates the `~/.local/state/phone-mirror/paused` flag so both sessions stay paused.
 
-Then, for maximum saving:
-- Turn **Mobile hotspot OFF** on the phone (Settings → Connections → Mobile hotspot and tethering).
-- Or turn phone Wi-Fi off if you were using Wi-Fi.
+`phone-pause` does **not** change the phone hotspot or Wi-Fi. It only stops mirroring and disconnects wireless ADB. Keep the hotspot on if you want to resume over it.
+
+If you also want to save the hotspot's battery/data, you can turn the hotspot off manually on the phone. In that case:
+- turn it back on **on the phone** before running `phone-resume`;
+- `phone-resume` cannot enable the hotspot, because ADB is disconnected while paused;
+- or plug USB into the PC and enable the hotspot from the mirror window.
 
 > **Important:** if the PC is using the phone hotspot as its internet connection, turning the hotspot off also disconnects the PC from the internet (Chrome Remote Desktop will go offline). The PC will reconnect to the hotspot when you turn it back on.
 
 ### Resume (reconnect)
 
-1. Turn the phone hotspot **ON** again (or connect the PC and phone to the same Wi-Fi, or plug in USB).
+1. Make sure the phone hotspot is **ON** (turn it on manually on the phone). Or connect the PC and phone to the same Wi-Fi, or plug in USB.
 2. Wait for the PC to connect to **<HOTSPOT_SSID>** (or USB).
 3. On the PC, run:
    ```bash
@@ -276,11 +279,15 @@ Then, for maximum saving:
    ```
    It reconnects ADB, restarts the mirror, and wakes/unlocks the phone screen.
 
+> `phone-resume` does **not** turn on the hotspot. If the hotspot is off, there is no network path to the phone, so it must be enabled on the phone first (or via USB + the mirror).
+
 ### Even simpler: toggle the hotspot
 
 If you do not run `phone-pause`, you can just turn the phone hotspot **OFF** and later **ON**:
 - OFF → ADB drops and the mirror window closes on its own.
 - ON → PC reconnects to the hotspot; the mirror service finds the gateway and reopens automatically. Wait 10–20 seconds.
+
+This is the **remote-friendly** method: no command is needed on the PC after the hotspot returns. Use `phone-pause` only when you can run `phone-resume` locally on the PC.
 
 The same works for USB: unplug to pause, plug in to resume. Use `phone-unlock` (or F10) if the phone screen is off after resuming.
 

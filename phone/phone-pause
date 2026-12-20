@@ -22,5 +22,8 @@ for dev in "$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $1 ~ /:/ {print $1}'
 done
 
 echo "Mirror paused and wireless ADB disconnected."
-echo "For maximum battery saving, also turn off the phone hotspot on the phone."
+echo "The phone hotspot/Wi-Fi was NOT changed."
+echo "Keep the hotspot on if you want phone-resume to reconnect over it."
+echo "If you turn the hotspot off manually, turn it back on on the phone first;"
+echo "phone-resume cannot enable the hotspot remotely."
 echo "Resume with: phone-resume"

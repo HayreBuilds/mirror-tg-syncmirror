@@ -12,4 +12,6 @@ if /home/hayredin/.local/bin/phone-wireless; then
 else
   systemctl --user start phone-mirror.service
   echo "Wireless connect failed; the mirror service is running and will keep retrying."
+  echo "If the phone hotspot is off, turn it ON on the phone first."
+  echo "phone-resume cannot enable the hotspot because ADB is disconnected."
 fi
