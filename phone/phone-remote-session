@@ -94,8 +94,10 @@ while true; do
   fi
 
   echo "[$(date '+%F %T')] remote session starting scrcpy on $TARGET" >> /tmp/phone-remote-session.log
+  # The Chrome Remote Desktop X server has no working VA-API/DMA-BUF path,
+  # so hardware decoding renders a green rectangle. Force software decoding.
   "$SCRCPY_BIN" -s "$TARGET" \
-    --stay-awake --no-audio --max-size=1024 --fullscreen \
+    --stay-awake --no-audio --max-size=1024 --hwdec=disabled --fullscreen \
     --window-title="Phone (Galaxy A24)"
   sleep 3
 done

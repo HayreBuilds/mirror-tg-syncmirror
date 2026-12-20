@@ -290,11 +290,13 @@ If it broke after using Chrome Remote Desktop, restart it (it auto-detects the r
 systemctl --user restart phone-nav.service
 ```
 
-### Remote session is black or windowed
+### Remote session is black, green, or windowed
 
 - Wait 5–10 seconds for the private X session to start.
 - The session runs its own Openbox and restarts scrcpy; check `/tmp/phone-remote-session.log` and `/tmp/phone-nav-remote.log`.
-- If needed, restart the host (this disconnects the current remote viewer):
+- A **green rectangle** means scrcpy used hardware decoding on the virtual X server. The session now forces `--hwdec=disabled` automatically; if you edit the script, keep that flag.
+- If the phone image is windowed instead of fullscreen, disconnect and reconnect once so the session starts after Openbox.
+- If needed, restart the host (this disconnects the current remote viewer; a polkit password prompt may appear):
 
 ```bash
 sudo systemctl restart chrome-remote-desktop@hayredin.service
