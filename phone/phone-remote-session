@@ -20,7 +20,9 @@ done
 
 # Keep a window manager running so scrcpy can go fullscreen and take focus.
 wm_running() {
-  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'
+  local id
+  id="$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | sed -n 's/.*window id # //p')"
+  [ -n "$id" ] && xprop -id "$id" _NET_WM_NAME >/dev/null 2>&1
 }
 (
   while true; do

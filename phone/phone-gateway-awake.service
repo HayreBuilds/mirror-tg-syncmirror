@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep this PC awake for remote phone access (blocks suspend and lid-close suspend)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-inhibit --what=handle-lid-switch:sleep --who=phone-remote --why="Chrome Remote Desktop phone gateway" --mode=block sleep infinity
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

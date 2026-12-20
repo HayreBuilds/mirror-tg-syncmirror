@@ -16,6 +16,7 @@ Installed parts:
 - **Scripts:** `~/.local/bin/phone-*`
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
 - **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
+- **Stay-awake service:** `phone-gateway-awake.service` (blocks suspend and lid-close suspend)
 - **Saved Wi-Fi IP:** `~/.local/state/phone-mirror/last_ip`
 
 **Lock screen:** Swipe only (no pattern/PIN/password). Fingerprints were removed when switched to Swipe.
@@ -375,6 +376,7 @@ Enter your Ubuntu password when prompted. The `.deb` is already saved at `~/Down
 ### Keep the gateway working
 
 - Keep the PC plugged in and online; AC suspend is already disabled (`sleep-inactive-ac-type = nothing`).
+- `phone-gateway-awake.service` blocks suspend for both idle and lid close, so you can close the laptop lid while leaving it as a gateway. Check it with `systemd-inhibit --list`. To allow normal sleep again: `systemctl --user stop phone-gateway-awake.service`.
 - Keep the phone connected by USB for reliability (or Wi-Fi/hotspot with `phone-wireless`).
 - User lingering is enabled, and `phone-mirror` / `phone-nav` services auto-start.
 - The remote X11 session uses `~/.local/bin/phone-remote-session` via `~/.chrome-remote-desktop-session`; it starts Openbox, `phone-nav`, and scrcpy fullscreen automatically, and restarts them if they exit.
