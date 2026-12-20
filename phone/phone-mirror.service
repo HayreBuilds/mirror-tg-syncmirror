@@ -1,0 +1,18 @@
+[Unit]
+Description=Auto-reconnect phone mirror (scrcpy)
+After=graphical-session.target network-online.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/hayredin
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PATH=/home/hayredin/.local/bin:/home/hayredin/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/hayredin/.local/bin/phone-mirror-daemon
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,186 @@
+#!/home/hayredin/anaconda3/bin/python3
+"""Keyboard navigation for the scrcpy mirror window.
+
+When the scrcpy window ("Phone (Galaxy A24)") has X11 focus:
+  Up / Down / Left / Right -> touch swipes (scroll / navigate)
+  F9  -> turn phone screen off
+  F10 -> wake phone and swipe-unlock
+
+All other keys and scrcpy shortcuts (Alt+B, Alt+H, F11, Alt+O, ...) are
+untouched because only the keys above are grabbed while scrcpy is focused.
+"""
+import os
+import subprocess
+import time
+
+from Xlib import X, XK, display
+
+HOME = os.path.expanduser("~")
+ADB = os.environ.get("ADB_BIN") or os.path.join(HOME, "Android/Sdk/platform-tools/adb")
+TITLE = "Phone (Galaxy A24)"
+UNLOCK = os.path.join(HOME, ".local/bin/phone-unlock")
+
+# Swipe gestures in phone pixels (screen is 1080x2340).
+# Arrow direction = direction you want to move/scroll.
+ACTIONS = {
+    "Up": ("swipe", 540, 900, 540, 1500, 180),     # scroll up / previous
+    "Down": ("swipe", 540, 1500, 540, 900, 180),   # scroll down / next
+    "Left": ("swipe", 300, 1170, 800, 1170, 180),  # go left / previous
+    "Right": ("swipe", 800, 1170, 300, 1170, 180), # go right / next
+    "F9": ("sleep",),
+    "F10": ("unlock",),
+    "Escape": ("back",),
+}
+
+
+def log(msg):
+    print(time.strftime("[%Y-%m-%d %H:%M:%S]"), msg, flush=True)
+
+
+def adb_device():
+    try:
+        out = subprocess.check_output([ADB, "devices"], text=True, timeout=3)
+    except Exception:
+        return None
+    usb = None
+    first = None
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            if ":" not in parts[0]:
+                usb = usb or parts[0]
+            first = first or parts[0]
+    return usb or first
+
+
+def run_adb(args):
+    dev = adb_device()
+    if not dev:
+        return
+    try:
+        subprocess.run([ADB, "-s", dev, "shell", *args],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5)
+    except Exception as exc:
+        log(f"adb failed: {exc}")
+
+
+def do_action(name):
+    act = ACTIONS.get(name)
+    if not act:
+        return
+    if act[0] == "swipe":
+        _, x1, y1, x2, y2, ms = act
+        run_adb(["input", "swipe", str(x1), str(y1), str(x2), str(y2), str(ms)])
+    elif act[0] == "sleep":
+        run_adb(["input", "keyevent", "KEYCODE_SLEEP"])
+    elif act[0] == "back":
+        run_adb(["input", "keyevent", "KEYCODE_BACK"])
+    elif act[0] == "unlock":
+        try:
+            subprocess.run([UNLOCK], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=8)
+        except Exception as exc:
+            log(f"unlock failed: {exc}")
+
+
+def main():
+    d = display.Display(os.environ.get("DISPLAY", ":0"))
+    root = d.screen().root
+    root.change_attributes(event_mask=X.KeyPressMask)
+
+    keycodes = {}
+    for name in ACTIONS:
+        sym = XK.string_to_keysym(name)
+        kc = d.keysym_to_keycode(sym)
+        if kc:
+            keycodes[kc] = name
+    lock_masks = [0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask]
+
+    def is_scrcpy_focused():
+        try:
+            f = d.get_input_focus().focus
+            if not hasattr(f, "id") or f.id in (0, 1, root.id):
+                return False
+            w = f
+            for _ in range(6):
+                try:
+                    title = w.get_wm_name()
+                    if isinstance(title, bytes):
+                        title = title.decode("utf-8", "ignore")
+                    if title == TITLE:
+                        return True
+                    cls = w.get_wm_class()
+                    if cls and any("scrcpy" in str(c).lower() for c in cls):
+                        return True
+                except Exception:
+                    pass
+                try:
+                    parent = w.query_tree().parent
+                except Exception:
+                    return False
+                if not parent or parent.id in (0, 1, root.id):
+                    return False
+                w = d.create_resource_object("window", parent.id)
+        except Exception:
+            return False
+        return False
+
+    grabbed = False
+
+    def grab():
+        nonlocal grabbed
+        if grabbed:
+            return
+        for kc in keycodes:
+            for mask in lock_masks:
+                try:
+                    root.grab_key(kc, mask, False, X.GrabModeAsync, X.GrabModeAsync)
+                except Exception:
+                    pass
+        d.sync()
+        grabbed = True
+        log("grabbed arrow/F9/F10 keys for scrcpy focus")
+
+    def ungrab():
+        nonlocal grabbed
+        if not grabbed:
+            return
+        for kc in keycodes:
+            for mask in lock_masks:
+                try:
+                    root.ungrab_key(kc, mask)
+                except Exception:
+                    pass
+        d.sync()
+        grabbed = False
+        log("released keys (scrcpy not focused)")
+
+    last_fire = {}
+    log("phone-nav started")
+    while True:
+        try:
+            while d.pending_events():
+                ev = d.next_event()
+                if ev.type != X.KeyPress:
+                    continue
+                name = keycodes.get(ev.detail)
+                if not name:
+                    continue
+                now = time.monotonic()
+                if now - last_fire.get(name, 0) < 0.18:
+                    continue
+                last_fire[name] = now
+                do_action(name)
+            focused = is_scrcpy_focused()
+            if focused:
+                grab()
+            else:
+                ungrab()
+        except Exception as exc:
+            log(f"loop error: {exc}")
+        time.sleep(0.06)
+
+
+if __name__ == "__main__":
+    main()

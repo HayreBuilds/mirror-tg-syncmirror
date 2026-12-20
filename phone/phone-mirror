@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Quick launcher for the Android phone mirror.
+# If the auto-reconnect service is installed, restart that instead of opening
+# a second duplicate window.
+set -e
+
+if systemctl --user is-active --quiet phone-mirror.service 2>/dev/null; then
+  systemctl --user restart phone-mirror.service
+  echo "Phone mirror restarted (phone-mirror.service)."
+  exit 0
+fi
+
+ADB_BIN="$(command -v adb || true)"
+if [ -z "$ADB_BIN" ]; then
+  ADB_BIN="$HOME/Android/Sdk/platform-tools/adb"
+fi
+if ! "$ADB_BIN" devices | awk 'NR>1 && $2=="device" {found=1} END{exit !found}'; then
+  echo "No authorized Android device found. Connect the phone by USB and check 'adb devices'."
+  exit 1
+fi
+exec "$HOME/.local/bin/scrcpy" --stay-awake --no-audio --max-size=1024 --window-title="Phone (Galaxy A24)" --window-x=480 --window-y=10 "$@"
