@@ -321,7 +321,53 @@ phone-screen toggle
 
 ---
 
-## 9. Notes
+## 9. Access from any other phone or PC (Chrome Remote Desktop)
+
+Leave this PC powered on and online as a gateway; then open the phone mirror from any browser or the Chrome Remote Desktop mobile app. The remote session is a dedicated X11 session that runs only the phone mirror, not your local desktop.
+
+### One-time installation (requires sudo)
+
+In a terminal on this PC, run:
+
+```bash
+bash /home/hayredin/Music/tg-syncmirror/phone/install-chrome-remote-desktop.sh
+```
+
+Enter your Ubuntu password when prompted. The `.deb` is already saved at `~/Downloads/chrome-remote-desktop_current_amd64.deb`.
+
+### Authorize your Google account
+
+1. Open **https://remotedesktop.google.com/headless** in Edge/Chrome on this PC.
+2. Sign in with your Google account and follow **Set up via SSH / Begin**.
+3. Copy the command shown and run it in a terminal on this PC.
+4. When prompted, set a **PIN (6+ digits)** and keep it private.
+5. The host registers this PC as a remote computer.
+
+> The setup command contains a one-time authorization code. Do not paste it into chat or share it.
+
+### Use it from any friend's phone or PC
+
+- Browser: open **https://remotedesktop.google.com/access**, sign in with your Google account, select this PC, enter the PIN.
+- Or install the **Chrome Remote Desktop** app on the friend's phone and sign in.
+- Use **Incognito/private browsing** on a borrowed device and log out afterward.
+- The remote session opens fullscreen with the phone mirror; the same keyboard controls work there (`Esc`, arrows, `F9/F10`, etc.).
+
+### Keep the gateway working
+
+- Keep the PC plugged in and online; AC suspend is already disabled (`sleep-inactive-ac-type = nothing`).
+- Keep the phone connected by USB for reliability (or Wi-Fi/hotspot with `phone-wireless`).
+- User lingering is enabled, and `phone-mirror` / `phone-nav` services auto-start.
+- The remote X11 session uses `~/.local/bin/phone-remote-session` via `~/.chrome-remote-desktop-session`; it starts Openbox, `phone-nav`, and scrcpy fullscreen automatically.
+- To remove remote access later, open https://remotedesktop.google.com/access and remove/disable the computer, or change the PIN.
+
+### Security
+
+- Do not port-forward ADB (`5555`) or scrcpy to the internet. Use Chrome Remote Desktop's authenticated connection only.
+- A person connected via Chrome Remote Desktop controls the phone session; only allow trusted people and log out on borrowed devices.
+
+---
+
+## 10. Notes
 
 - Audio mirroring is disabled for stability (remove `--no-audio` to enable).
 - Video uses `--max-size=1024` for smoother USB/Wi-Fi mirroring.

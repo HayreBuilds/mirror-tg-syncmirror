@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Runs inside a Chrome Remote Desktop X11 session.
+# Starts a lightweight window manager, keyboard navigation helper, and scrcpy.
+set -u
+export PATH="/home/hayredin/.local/bin:/home/hayredin/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin"
+ADB_BIN="$(command -v adb || true)"
+[ -z "$ADB_BIN" ] && ADB_BIN="$HOME/Android/Sdk/platform-tools/adb"
+SCRCPY_BIN="$HOME/.local/bin/scrcpy"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/phone-mirror"
+mkdir -p "$STATE_DIR"
+LAST_IP_FILE="$STATE_DIR/last_ip"
+WIFI_PORT=5555
+
+# Lightweight WM so the scrcpy window gets focus and can go fullscreen.
+if ! pgrep -x openbox >/dev/null 2>&1; then
+  openbox --sm-disable >/tmp/phone-openbox.log 2>&1 &
+  sleep 0.6
+fi
+
+# Keyboard navigation for THIS X display (remote session).
+if [ -x /home/hayredin/anaconda3/bin/python3 ] && [ -f "$HOME/.local/bin/phone-nav" ]; then
+  /home/hayredin/anaconda3/bin/python3 "$HOME/.local/bin/phone-nav" \
+    >/tmp/phone-nav-remote.log 2>&1 &
+  NAV_PID=$!
+  trap 'kill "$NAV_PID" 2>/dev/null || true' EXIT
+fi
+
+usb_serial() {
+  "$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}'
+}
+existing_tcp() {
+  "$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 ~ /:/ {print $1; exit}'
+}
+wifi_ip_of() {
+  "$ADB_BIN" -s "$1" shell 'ip -4 addr show wlan0 2>/dev/null' 2>/dev/null \
+    | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1
+}
+gateway() {
+  ip route 2>/dev/null | awk '$1=="default" {print $3; exit}'
+}
+
+while true; do
+  TARGET="$(usb_serial)"
+  if [ -z "$TARGET" ]; then
+    TARGET="$(existing_tcp)"
+  fi
+  if [ -z "$TARGET" ]; then
+    IP="$(cat "$LAST_IP_FILE" 2>/dev/null || true)"
+    GW="$(gateway)"
+    for cand in "$IP" "$GW"; do
+      [ -z "$cand" ] && continue
+      timeout 6 "$ADB_BIN" connect "${cand}:${WIFI_PORT}" >/dev/null 2>&1 || true
+      sleep 1
+      if "$ADB_BIN" devices 2>/dev/null | awk -v t="${cand}:${WIFI_PORT}" 'NR>1 && $1==t && $2=="device" {f=1} END{exit !f}'; then
+        TARGET="${cand}:${WIFI_PORT}"
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$TARGET" ]; then
+    sleep 4
+    continue
+  fi
+
+  # Keep saved IP fresh when USB is available.
+  USB="$(usb_serial)"
+  if [ -n "$USB" ]; then
+    IP="$(wifi_ip_of "$USB")"
+    [ -n "$IP" ] && echo "$IP" > "$LAST_IP_FILE"
+  fi
+
+  echo "[$(date '+%F %T')] remote session starting scrcpy on $TARGET" >> /tmp/phone-remote-session.log
+  "$SCRCPY_BIN" -s "$TARGET" \
+    --stay-awake --no-audio --max-size=1024 --fullscreen \
+    --window-title="Phone (Galaxy A24)"
+  sleep 3
+done

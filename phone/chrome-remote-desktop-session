@@ -1,0 +1,3 @@
+#!/bin/bash
+# Chrome Remote Desktop session: show the phone mirror directly.
+exec /home/hayredin/.local/bin/phone-remote-session
