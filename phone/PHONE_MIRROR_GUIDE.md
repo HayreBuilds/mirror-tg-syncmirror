@@ -15,6 +15,7 @@ Installed parts:
 - **ADB:** `~/Android/Sdk/platform-tools/adb`
 - **Scripts:** `~/.local/bin/phone-*`
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
+- **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
 - **Saved Wi-Fi IP:** `~/.local/state/phone-mirror/last_ip`
 
 **Lock screen:** Swipe only (no pattern/PIN/password). Fingerprints were removed when switched to Swipe.
@@ -282,6 +283,22 @@ systemctl --user status phone-nav.service --no-pager
 journalctl --user -u phone-nav.service -n 30 --no-pager
 ```
 
+If it broke after using Chrome Remote Desktop, restart it (it auto-detects the right X authorization):
+
+```bash
+systemctl --user restart phone-nav.service
+```
+
+### Remote session is black or windowed
+
+- Wait 5–10 seconds for the private X session to start.
+- The session runs its own Openbox and restarts scrcpy; check `/tmp/phone-remote-session.log` and `/tmp/phone-nav-remote.log`.
+- If needed, restart the host (this disconnects the current remote viewer):
+
+```bash
+sudo systemctl restart chrome-remote-desktop@hayredin.service
+```
+
 ### Service keeps restarting or no window
 
 ```bash
@@ -351,13 +368,18 @@ Enter your Ubuntu password when prompted. The `.deb` is already saved at `~/Down
 - Or install the **Chrome Remote Desktop** app on the friend's phone and sign in.
 - Use **Incognito/private browsing** on a borrowed device and log out afterward.
 - The remote session opens fullscreen with the phone mirror; the same keyboard controls work there (`Esc`, arrows, `F9/F10`, etc.).
+- The first connection can show a black screen for about 5–10 seconds while the private X session starts. Wait, or disconnect/reconnect once.
+- If the browser window is small, use the browser's fullscreen (F11) for more room. The remote desktop resolution is fixed by Chrome Remote Desktop; the phone image keeps its aspect ratio.
+- Only one person should control the phone at a time. Two viewers can connect, but they will both send touch/key input.
 
 ### Keep the gateway working
 
 - Keep the PC plugged in and online; AC suspend is already disabled (`sleep-inactive-ac-type = nothing`).
 - Keep the phone connected by USB for reliability (or Wi-Fi/hotspot with `phone-wireless`).
 - User lingering is enabled, and `phone-mirror` / `phone-nav` services auto-start.
-- The remote X11 session uses `~/.local/bin/phone-remote-session` via `~/.chrome-remote-desktop-session`; it starts Openbox, `phone-nav`, and scrcpy fullscreen automatically.
+- The remote X11 session uses `~/.local/bin/phone-remote-session` via `~/.chrome-remote-desktop-session`; it starts Openbox, `phone-nav`, and scrcpy fullscreen automatically, and restarts them if they exit.
+- After a PC reboot, the Chrome Remote Desktop host starts as a system service. You can connect without logging in locally; the session starts the phone mirror itself.
+- The local and remote sessions discover the correct X authorization automatically (`phone-xauth`), so starting a remote session does not break the local `Esc`/arrow keys.
 - To remove remote access later, open https://remotedesktop.google.com/access and remove/disable the computer, or change the PIN.
 
 ### Security

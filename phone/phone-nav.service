@@ -10,7 +10,7 @@ Environment=DISPLAY=:0
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=PATH=/home/hayredin/.local/bin:/home/hayredin/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/hayredin/anaconda3/bin/python3 /home/hayredin/.local/bin/phone-nav
+ExecStart=/home/hayredin/.local/bin/phone-nav-start
 Restart=always
 RestartSec=3
 

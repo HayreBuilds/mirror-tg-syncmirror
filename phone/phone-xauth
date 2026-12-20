@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Print the X authority file to use for a display.
+# Xwayland on :0 uses a random -auth file that changes every login, so the
+# systemd user manager's XAUTHORITY can be stale or point at another display.
+set -u
+disp="${1:-${DISPLAY:-:0}}"
+
+case "$disp" in
+  :0|:0.*)
+    auth="$(ps -eo args 2>/dev/null | awk '/Xwayland[[:space:]]+:0([[:space:]]|$)/ {for(i=1;i<=NF;i++) if($i=="-auth"){print $(i+1); exit}}')"
+    if [ -n "${auth:-}" ] && [ -r "$auth" ]; then
+      printf '%s\n' "$auth"
+      exit 0
+    fi
+    ;;
+esac
+
+if [ -n "${XAUTHORITY:-}" ] && [ -r "${XAUTHORITY:-}" ]; then
+  printf '%s\n' "$XAUTHORITY"
+  exit 0
+fi
+
+[ -r "$HOME/.Xauthority" ] && printf '%s\n' "$HOME/.Xauthority"

@@ -15,6 +15,7 @@ fi
 # Chrome Remote Desktop 159 requires libxtst6 >= 2:1.2.5; Ubuntu 24.04 ships 2:1.2.3.
 # This compatible newer package is from Ubuntu 26.04 and has the same dependencies.
 sudo apt-get update
+sudo apt-get install -y openbox x11-utils
 sudo apt-get install -y "$LIBDEB"
 sudo apt-get install -y "$DEB"
 echo

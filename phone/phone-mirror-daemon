@@ -19,6 +19,13 @@ WIFI_PORT="${PHONE_ADB_PORT:-5555}"
 export DISPLAY="${DISPLAY:-:0}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 
+# Use the right X cookie for the local display. Xwayland's auth file changes
+# every login and a remote-desktop session can overwrite the manager env.
+if [ -x "$HOME/.local/bin/phone-xauth" ]; then
+  XAUTH="$("$HOME/.local/bin/phone-xauth" "$DISPLAY" 2>/dev/null || true)"
+  [ -n "$XAUTH" ] && export XAUTHORITY="$XAUTH"
+fi
+
 log() { echo "[$(date '+%F %T')] $*"; }
 
 usb_serial() {

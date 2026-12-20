@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Start phone-nav with the correct Xauthority for the local Wayland/XWayland
+# display. The systemd user manager's environment can point at a different
+# display (for example after a Chrome Remote Desktop session starts).
+set -u
+disp="${DISPLAY:-:0}"
+auth="$("$HOME/.local/bin/phone-xauth" "$disp" 2>/dev/null || true)"
+[ -n "${auth:-}" ] && export XAUTHORITY="$auth"
+export DISPLAY="$disp"
+exec /home/hayredin/anaconda3/bin/python3 "$HOME/.local/bin/phone-nav"

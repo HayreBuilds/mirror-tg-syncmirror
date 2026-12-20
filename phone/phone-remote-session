@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside a Chrome Remote Desktop X11 session.
 # Starts a lightweight window manager, keyboard navigation helper, and scrcpy.
+# DISPLAY and XAUTHORITY are provided by Chrome Remote Desktop.
 set -u
 export PATH="/home/hayredin/.local/bin:/home/hayredin/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin"
 ADB_BIN="$(command -v adb || true)"
@@ -11,19 +12,39 @@ mkdir -p "$STATE_DIR"
 LAST_IP_FILE="$STATE_DIR/last_ip"
 WIFI_PORT=5555
 
-# Lightweight WM so the scrcpy window gets focus and can go fullscreen.
-if ! pgrep -x openbox >/dev/null 2>&1; then
-  openbox --sm-disable >/tmp/phone-openbox.log 2>&1 &
-  sleep 0.6
-fi
+# Wait until the X server for this remote session is ready.
+for _ in $(seq 1 30); do
+  xdpyinfo >/dev/null 2>&1 && break
+  sleep 0.3
+done
 
-# Keyboard navigation for THIS X display (remote session).
-if [ -x /home/hayredin/anaconda3/bin/python3 ] && [ -f "$HOME/.local/bin/phone-nav" ]; then
-  /home/hayredin/anaconda3/bin/python3 "$HOME/.local/bin/phone-nav" \
-    >/tmp/phone-nav-remote.log 2>&1 &
-  NAV_PID=$!
-  trap 'kill "$NAV_PID" 2>/dev/null || true' EXIT
-fi
+# Keep a window manager running so scrcpy can go fullscreen and take focus.
+wm_running() {
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'
+}
+(
+  while true; do
+    if ! wm_running; then
+      openbox --sm-disable
+    else
+      sleep 5
+    fi
+  done
+) >/tmp/phone-openbox.log 2>&1 &
+
+# Keep keyboard navigation alive for this display only.
+(
+  while true; do
+    /home/hayredin/anaconda3/bin/python3 "$HOME/.local/bin/phone-nav"
+    sleep 2
+  done
+) >/tmp/phone-nav-remote.log 2>&1 &
+
+# Wait for the window manager before scrcpy, otherwise --fullscreen is ignored.
+for _ in $(seq 1 20); do
+  wm_running && break
+  sleep 0.3
+done
 
 usb_serial() {
   "$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}'
@@ -63,7 +84,7 @@ while true; do
     continue
   fi
 
-  # Keep saved IP fresh when USB is available.
+  # Keep the saved Wi-Fi IP fresh when USB is available.
   USB="$(usb_serial)"
   if [ -n "$USB" ]; then
     IP="$(wifi_ip_of "$USB")"
