@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reconnect the phone over Wi-Fi / hotspot / Wireless debugging.
 # Usage:
-#   phone-wireless                 # use USB to refresh IP, or try saved IP/gateway
+#   phone-wireless                 # auto: USB info, known IPs, then PC gateway (hotspot)
 #   phone-wireless 10.4.x.y:5555   # explicit wireless-debugging or tcpip target
 set -u
 
@@ -12,60 +12,89 @@ fi
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/phone-mirror"
 mkdir -p "$STATE_DIR"
 LAST_IP_FILE="$STATE_DIR/last_ip"
-PORT=5555
+KNOWN_IPS_FILE="$STATE_DIR/known_ips"
+PAUSED_FILE="$STATE_DIR/paused"
+PORT="${PHONE_ADB_PORT:-5555}"
 TARGET="${1:-}"
 
 is_online() {
   "$ADB_BIN" devices 2>/dev/null | awk -v t="$1" 'NR>1 && $1==t && $2=="device" {f=1} END{exit !f}'
 }
 
+remember_ip() {
+  local ip="$1"
+  case "$ip" in
+    192.168.*|10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*)
+      echo "$ip" > "$LAST_IP_FILE"
+      grep -qxF "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE" ;;
+  esac
+}
+
 if [ -z "$TARGET" ]; then
   USB="$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')"
   if [ -n "$USB" ]; then
     IP="$("$ADB_BIN" -s "$USB" shell 'ip -4 addr show wlan0 2>/dev/null' 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1)"
-    if [ -z "$IP" ]; then
-      echo "Phone Wi-Fi is off (no wlan0 IP). Turn on phone Wi-Fi first, or connect USB."
-      echo "While USB is connected you can run: adb -s $USB shell cmd wifi set-wifi-enabled enabled"
-      exit 1
-    fi
-    echo "$IP" > "$LAST_IP_FILE"
-    PROP="$("$ADB_BIN" -s "$USB" shell getprop service.adb.tcp.port 2>/dev/null | tr -d '\r')"
-    if [ "$PROP" != "$PORT" ]; then
-      "$ADB_BIN" -s "$USB" tcpip "$PORT" >/dev/null 2>&1 || true
-      sleep 2
-    fi
-    TARGET="${IP}:${PORT}"
-  else
-    IP="$(cat "$LAST_IP_FILE" 2>/dev/null || true)"
-    GW="$(ip route 2>/dev/null | awk '$1=="default" {print $3; exit}')"
-    for cand in "$IP" "$GW"; do
-      [ -z "$cand" ] && continue
-      TARGET="${cand}:${PORT}"
-      timeout 8 "$ADB_BIN" connect "$TARGET" >/dev/null 2>&1 || true
-      sleep 1
-      if is_online "$TARGET"; then echo "$cand" > "$LAST_IP_FILE"; break; fi
-      TARGET=""
-    done
-    if [ -z "$TARGET" ]; then
-      echo "Could not reach the phone wirelessly. Plug USB in once, enable Wi-Fi, then run phone-wireless again."
-      echo "If using Wireless debugging, pass the shown IP:port: phone-wireless <ip:port>"
-      exit 1
+    if [ -n "$IP" ]; then
+      remember_ip "$IP"
+      PROP="$("$ADB_BIN" -s "$USB" shell getprop service.adb.tcp.port 2>/dev/null | tr -d '\r')"
+      if [ "$PROP" != "$PORT" ]; then
+        "$ADB_BIN" -s "$USB" tcpip "$PORT" >/dev/null 2>&1 || true
+        sleep 2
+      fi
+      TARGET="${IP}:${PORT}"
     fi
   fi
+
+  if [ -z "$TARGET" ]; then
+    GW="$(ip route 2>/dev/null | awk '$1=="default" {print $3; exit}')"
+    while read -r cand; do
+      [ -z "$cand" ] && continue
+      if is_online "${cand}:${PORT}"; then
+        TARGET="${cand}:${PORT}"
+        remember_ip "$cand"
+        break
+      fi
+      timeout 4 "$ADB_BIN" connect "${cand}:${PORT}" >/dev/null 2>&1 || true
+      sleep 1
+      if is_online "${cand}:${PORT}"; then
+        TARGET="${cand}:${PORT}"
+        remember_ip "$cand"
+        break
+      fi
+      "$ADB_BIN" disconnect "${cand}:${PORT}" >/dev/null 2>&1 || true
+    done < <({ cat "$LAST_IP_FILE" 2>/dev/null; cat "$KNOWN_IPS_FILE" 2>/dev/null; echo "$GW"; } | awk 'NF && !seen[$0]++')
+  fi
+
+  if [ -z "$TARGET" ]; then
+    # USB-only connection still works for the mirror service.
+    if [ -n "$USB" ]; then
+      echo "USB connected ($USB), but no Wi-Fi/hotspot IP is reachable yet."
+      echo "The mirror service will use USB."
+      systemctl --user restart phone-mirror.service
+      exit 0
+    fi
+    echo "Could not reach the phone wirelessly."
+    echo "- If using phone hotspot: connect this PC to the phone hotspot, then run phone-wireless."
+    echo "- If using Wi-Fi: make sure PC and phone are on the same network, then run phone-wireless."
+    echo "- If using Wireless debugging: phone-wireless <ip:port>"
+    exit 1
+  fi
 else
-  timeout 8 "$ADB_BIN" connect "$TARGET" >/dev/null 2>&1 || true
+  timeout 6 "$ADB_BIN" connect "$TARGET" >/dev/null 2>&1 || true
   sleep 1
   if ! is_online "$TARGET"; then
     echo "Could not connect to $TARGET"
     exit 1
   fi
-  HOST="${TARGET%%:*}"
-  case "$HOST" in
-    192.168.*|10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*)
-      echo "$HOST" > "$LAST_IP_FILE" ;;
-  esac
+  remember_ip "${TARGET%%:*}"
 fi
 
+# phone-wireless also resumes a paused mirror.
+rm -f "$PAUSED_FILE"
 echo "Wireless ADB connected: $TARGET"
 systemctl --user restart phone-mirror.service
 echo "phone-mirror.service restarted."
+
+if [ -f "$KNOWN_IPS_FILE" ]; then
+  echo "Known phone IPs: $(tr '\n' ' ' < "$KNOWN_IPS_FILE")"
+fi

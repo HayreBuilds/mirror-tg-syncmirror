@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Keep scrcpy connected to the phone:
 # - uses USB when the cable is connected
-# - keeps ADB over Wi-Fi (port 5555) ready and saves the phone's Wi-Fi IP
+# - otherwise uses ADB over Wi-Fi / phone hotspot (port 5555)
+# - tries an already-connected TCP device, known phone IPs, and the PC's
+#   default gateway (the phone when connected to its hotspot)
 # - reopens the mirror automatically after unplug/replug, reboot, or close
-# - falls back to Wi-Fi, an already-connected wireless-debugging port, or the
-#   default gateway (phone hotspot)
+# - uses lighter video settings over Wi-Fi for lower latency
 set -u
 
 ADB_BIN="${ADB_BIN:-$(command -v adb || true)}"
@@ -15,6 +16,8 @@ SCRCPY_BIN="${SCRCPY_BIN:-$HOME/.local/bin/scrcpy}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/phone-mirror"
 mkdir -p "$STATE_DIR"
 LAST_IP_FILE="$STATE_DIR/last_ip"
+PAUSED_FILE="$STATE_DIR/paused"
+KNOWN_IPS_FILE="$STATE_DIR/known_ips"
 WIFI_PORT="${PHONE_ADB_PORT:-5555}"
 export DISPLAY="${DISPLAY:-:0}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
@@ -52,16 +55,42 @@ tcp_connected() {
     | awk -v t="${ip}:${WIFI_PORT}" 'NR>1 && $1==t && $2=="device" {f=1} END{exit !f}'
 }
 
+remember_ip() {
+  local ip="$1"
+  [ -z "$ip" ] && return 0
+  echo "$ip" > "$LAST_IP_FILE"
+  grep -qxF "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
+}
+
 try_connect_wifi() {
   local ip="$1"
   [ -z "$ip" ] && return 1
   tcp_connected "$ip" && return 0
-  timeout 8 "$ADB_BIN" connect "${ip}:${WIFI_PORT}" >/dev/null 2>&1 || true
+  timeout 4 "$ADB_BIN" connect "${ip}:${WIFI_PORT}" >/dev/null 2>&1 || true
   sleep 1
-  tcp_connected "$ip"
+  if tcp_connected "$ip"; then
+    remember_ip "$ip"
+    return 0
+  fi
+  # Remove failed/offline entries so they do not confuse the next attempt.
+  "$ADB_BIN" disconnect "${ip}:${WIFI_PORT}" >/dev/null 2>&1 || true
+  return 1
+}
+
+candidate_ips() {
+  {
+    cat "$LAST_IP_FILE" 2>/dev/null
+    cat "$KNOWN_IPS_FILE" 2>/dev/null
+    default_gateway
+  } | awk 'NF && !seen[$0]++'
 }
 
 while true; do
+  if [ -f "$PAUSED_FILE" ]; then
+    sleep 5
+    continue
+  fi
+
   USB="$(usb_serial)"
   TARGET=""
 
@@ -77,7 +106,7 @@ while true; do
     if [ -n "$USB" ]; then
       IP="$(wifi_ip_of "$USB")"
       if [ -n "$IP" ]; then
-        echo "$IP" > "$LAST_IP_FILE"
+        remember_ip "$IP"
         try_connect_wifi "$IP" || true
       fi
       TARGET="$USB"
@@ -85,22 +114,18 @@ while true; do
   fi
 
   if [ -z "$TARGET" ]; then
-    # Already connected via Wireless debugging or a previous adb connect?
+    # Already connected via Wi-Fi / hotspot / Wireless debugging?
     TARGET="$(existing_tcp_device)"
   fi
 
   if [ -z "$TARGET" ]; then
-    IP="$(cat "$LAST_IP_FILE" 2>/dev/null || true)"
-    if try_connect_wifi "$IP"; then
-      TARGET="${IP}:${WIFI_PORT}"
-    else
-      # If the PC is connected to the phone's hotspot, its gateway is the phone.
-      GW="$(default_gateway)"
-      if [ -n "$GW" ] && [ "$GW" != "$IP" ] && try_connect_wifi "$GW"; then
-        echo "$GW" > "$LAST_IP_FILE"
-        TARGET="${GW}:${WIFI_PORT}"
+    while read -r CAND; do
+      [ -z "$CAND" ] && continue
+      if try_connect_wifi "$CAND"; then
+        TARGET="${CAND}:${WIFI_PORT}"
+        break
       fi
-    fi
+    done < <(candidate_ips)
   fi
 
   if [ -z "$TARGET" ]; then
@@ -108,19 +133,26 @@ while true; do
     continue
   fi
 
+  # Lighter settings over Wi-Fi/hotspot; full quality over USB.
+  if [[ "$TARGET" == *:* ]]; then
+    VIDEO_ARGS=(--max-size=960 --video-bit-rate=6M --max-fps=30)
+  else
+    VIDEO_ARGS=(--max-size=1024)
+  fi
+
   log "starting scrcpy on $TARGET"
   "$SCRCPY_BIN" -s "$TARGET" \
-    --stay-awake --no-audio --max-size=1024 \
+    --stay-awake --no-audio "${VIDEO_ARGS[@]}" \
     --window-title="Phone (Galaxy A24)" \
     --window-x=480 --window-y=10 &
   SCRCPY_PID=$!
 
-  # While mirrored, keep the saved Wi-Fi IP fresh and connect if Wi-Fi appears.
+  # While mirrored, keep known Wi-Fi IPs fresh when USB is available.
   while kill -0 "$SCRCPY_PID" 2>/dev/null; do
     if [ -n "$USB" ]; then
       IP="$(wifi_ip_of "$USB")"
       if [ -n "$IP" ]; then
-        echo "$IP" > "$LAST_IP_FILE"
+        remember_ip "$IP"
         try_connect_wifi "$IP" || true
       fi
     fi
@@ -128,5 +160,5 @@ while true; do
   done
   wait "$SCRCPY_PID"
   log "scrcpy exited (rc=$?); reconnecting..."
-  sleep 3
+  sleep 2
 done

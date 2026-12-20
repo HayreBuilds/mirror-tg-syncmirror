@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Pause mirroring and disconnect wireless ADB to save phone battery.
+# The phone keeps working normally; run phone-resume when you need it again.
+set -u
+ADB_BIN="$(command -v adb || true)"
+[ -z "$ADB_BIN" ] && ADB_BIN="$HOME/Android/Sdk/platform-tools/adb"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/phone-mirror"
+mkdir -p "$STATE_DIR"
+touch "$STATE_DIR/paused"
+
+# Stop the local mirror (this also stops its scrcpy).
+systemctl --user stop phone-mirror.service 2>/dev/null || true
+
+# Stop the remote Chrome Remote Desktop session's scrcpy, if any.
+for pid in $(ps -eo pid,args | awk '$2 ~ /\/scrcpy$/ && /--fullscreen/ {print $1}'); do
+  kill "$pid" 2>/dev/null || true
+done
+
+# Disconnect ADB over Wi-Fi/hotspot (USB is left alone).
+for dev in "$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $1 ~ /:/ {print $1}')"; do
+  "$ADB_BIN" disconnect "$dev" >/dev/null 2>&1 || true
+done
+
+echo "Mirror paused and wireless ADB disconnected."
+echo "For maximum battery saving, also turn off the phone hotspot on the phone."
+echo "Resume with: phone-resume"

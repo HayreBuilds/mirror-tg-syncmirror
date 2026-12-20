@@ -8,6 +8,7 @@ Installed parts:
 - **Keyboard navigation service:** `phone-nav.service` (arrows, Esc, F9/F10)
 - **Launcher:** `phone-mirror`
 - **Wireless reconnect helper:** `phone-wireless`
+- **Pause / resume (battery saving):** `phone-pause`, `phone-resume`
 - **Unlock helper:** `phone-unlock`
 - **Screen helper:** `phone-screen off|on|toggle`
 - **Window title:** `Phone (Galaxy A24)`
@@ -17,7 +18,12 @@ Installed parts:
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
 - **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
 - **Stay-awake service:** `phone-gateway-awake.service` (blocks suspend and lid-close suspend)
-- **Saved Wi-Fi IP:** `~/.local/state/phone-mirror/last_ip`
+- **Saved phone IPs:** `~/.local/state/phone-mirror/last_ip`, `known_ips`
+  - Current hotspot (SSID `<HOTSPOT_SSID>`): `<HOTSPOT_IP>` (PC gateway while connected to hotspot)
+  - Campus Wi-Fi (AAU-CNCS-Staff): `<PHONE_WIFI_IP>`
+  - ADB TCP port: `5555`
+
+**Current working setup:** phone on charger, mobile hotspot **<HOTSPOT_SSID>** ON, PC connected to **<HOTSPOT_SSID>**, ADB over `<HOTSPOT_IP>:5555`. The mirror uses Wi-Fi-tuned settings (`960` max size, `6M` bitrate, `30 fps`).
 
 **Lock screen:** Swipe only (no pattern/PIN/password). Fingerprints were removed when switched to Swipe.
 
@@ -25,13 +31,13 @@ Installed parts:
 
 ## 1. Normal use (automatic)
 
-1. Keep the USB cable connected if possible.
-2. Log in to Ubuntu. `phone-mirror.service` and `phone-nav.service` start automatically.
+1. Connect the phone in any supported way: USB to the PC, phone hotspot + PC on that hotspot, or both on the same Wi-Fi.
+2. Log in to Ubuntu (or leave the PC as the remote gateway). `phone-mirror.service` and `phone-nav.service` start automatically.
 3. The **Phone (Galaxy A24)** window opens on the PC.
 4. Control the phone with the PC mouse and keyboard.
-5. If the Swipe lock screen appears, drag up with the mouse or run `phone-unlock`.
+5. If the lock screen appears, drag up with the mouse or run `phone-unlock` (F10 works in the mirror window).
 
-If the phone is disconnected/reconnected or reboots while USB is connected, the service automatically reconnects and reopens the window.
+The daemon automatically tries USB first, then an already-connected wireless device, then known phone IPs, then the PC's default gateway (phone hotspot). It reopens the window after disconnect/reconnect, phone reboot, or window close.
 
 If the window is hidden or off-screen, run:
 
@@ -40,6 +46,8 @@ phone-mirror
 ```
 
 That restarts the mirror service and puts the window back at the visible position.
+
+> **Tip:** with the phone on a charger, keep the hotspot or Wi-Fi on. If neither is on and USB is not connected, the PC cannot reach the phone.
 
 ---
 
@@ -118,61 +126,79 @@ journalctl --user -u phone-nav.service -n 30 --no-pager
 
 ## 4. Connection methods and fallbacks
 
-The goal is to keep access even if one method fails.
+There are three practical ways to connect. Use whichever is convenient; the PC daemon handles the switch automatically.
 
-### 4.1 USB (primary, most reliable)
+| Method | Phone side | PC side | Notes |
+|---|---|---|---|
+| **USB cable to PC** | USB cable to PC, USB debugging allowed | automatic | Fastest and most reliable; phone charges from PC |
+| **Phone hotspot (current)** | Mobile hotspot **ON** (SSID `<HOTSPOT_SSID>`), phone on charger | PC Wi-Fi connected to **<HOTSPOT_SSID>** | Works without shared Wi-Fi; PC internet uses phone mobile data |
+| **Same Wi-Fi network** | Phone Wi-Fi ON, e.g. **AAU-CNCS-Staff** | PC on the same Wi-Fi | IP can change; campus network may isolate clients |
+| **Wireless debugging** | Developer options → Wireless debugging ON | `adb pair` then `adb connect` | Needed if `adb tcpip 5555` was reset |
 
-- Plug USB cable; `phone-mirror.service` opens the window.
-- After a phone reboot, USB debugging remains authorized if it was previously allowed.
-- If the cable is loose, unplug/replug fully; the service reconnects automatically.
+### 4.1 USB cable to the PC (most reliable)
 
-### 4.2 Wi-Fi on the same network
-
-When USB is connected, the daemon sets ADB over TCP port `5555` and saves the phone's Wi-Fi IP. If you unplug USB while the phone stays powered on and on reachable Wi-Fi, scrcpy reconnects over Wi-Fi automatically.
+1. Plug the phone into the PC with a data USB cable.
+2. If the phone shows **Allow USB debugging?**, tap **Allow** (check “Always allow”).
+3. The daemon detects USB, sets ADB TCP port `5555` if needed, records the phone's Wi-Fi IP, and opens the mirror automatically.
 
 ```bash
-# Check devices
-adb devices -l
+adb devices -l          # should list the serial, e.g. <PHONE_SERIAL>
+phone-mirror            # restart/reopen the mirror if needed
+```
 
-# Check phone IP
-adb -s <PHONE_SERIAL> shell 'ip -4 addr show wlan0 | grep inet'
+- Unplugging stops the mirror; plugging back in reopens it automatically.
+- After a phone reboot, USB debugging stays authorized.
 
-# Reconnect/restart mirror over Wi-Fi
-phone-wireless
+### 4.2 Phone hotspot (current wireless setup)
+
+Use this when the phone is on a charger and you do not want a USB cable to the PC.
+
+**On the phone:**
+1. **Settings → Connections → Mobile hotspot and tethering → Mobile hotspot → ON**.
+2. Keep the hotspot name/password (currently SSID `<HOTSPOT_SSID>`).
+
+**On the PC:**
+1. Connect Wi-Fi to **<HOTSPOT_SSID>**. The PC's default gateway becomes the phone's hotspot IP (currently `<HOTSPOT_IP>`).
+2. Run:
+   ```bash
+   phone-resume        # or: phone-wireless
+   ```
+   `phone-wireless` checks the saved hotspot IP, known IPs, and the PC gateway, then restarts the mirror.
+3. If it does not connect, check the current gateway and pass it explicitly:
+   ```bash
+   ip route | awk '$1=="default"{print $3}'
+   phone-wireless <HOTSPOT_IP>:5555
+   ```
+
+Notes:
+- The phone must have mobile data if the PC also needs internet while on the hotspot (Chrome Remote Desktop and Telegram need internet).
+- While on the hotspot, PC internet uses the phone's mobile data. Turn the hotspot off when you do not need it to save battery/data.
+- ADB TCP port `5555` must have been enabled once while USB was connected. It stays active while the phone remains powered on, but resets after a phone reboot.
+- Hotspot IP can change; the daemon checks the PC's default gateway, so `phone-wireless` usually finds it automatically.
+
+### 4.3 Same Wi-Fi network
+
+When both the phone and PC are on the same Wi-Fi (for example **AAU-CNCS-Staff**):
+
+```bash
+# On the phone, turn Wi-Fi on (only while USB is connected):
+adb -s <PHONE_SERIAL> shell cmd wifi set-wifi-enabled enabled
+
+# Check the phone's Wi-Fi IP:
+adb -s <HOTSPOT_IP>:5555 shell 'ip -4 addr show wlan0 | grep inet'
+
+# Save/connect using the IP:
+phone-wireless <PHONE_WIFI_IP>:5555
 ```
 
 Notes:
+- The phone IP changes between networks/sessions (last campus IP was `<PHONE_WIFI_IP>`). `phone-wireless` reads the current IP while USB is connected and saves it to `known_ips`.
+- Campus Wi-Fi may block PC-to-phone connections or be slow; hotspot or USB is preferred.
+- On the phone, `cmd wifi set-wifi-enabled enabled|disabled` is more reliable than `svc wifi enable`.
 
-- Phone Wi-Fi and PC Wi-Fi must be on networks that can reach each other (campus network works from this PC when reachable).
-- If the phone IP changed, run `phone-wireless` while USB is connected; it reads and saves the new IP.
-- `svc wifi enable` sometimes does not stick; use:
-  ```bash
-  adb -s <PHONE_SERIAL> shell cmd wifi set-wifi-enabled enabled
-  adb -s <PHONE_SERIAL> shell cmd wifi set-wifi-enabled disabled
-  ```
-- Wi-Fi can be slow on campus; USB is preferred for large transfers.
+### 4.4 Android Wireless debugging (fallback if port 5555 is reset)
 
-### 4.3 Phone hotspot (no shared Wi-Fi needed)
-
-If the phone has mobile data and you have no cable/Wi-Fi:
-
-1. On the phone: **Settings → Connections → Mobile hotspot and tethering → Mobile hotspot → ON**. Set a hotspot password if needed.
-2. On the PC: connect Wi-Fi to the phone's hotspot SSID.
-3. The PC's default gateway is now the phone's IP (usually `192.168.43.1` or similar). Run:
-   ```bash
-   phone-wireless
-   ```
-   It tries the saved IP first, then the PC default gateway.
-4. Or pass the phone IP explicitly:
-   ```bash
-   phone-wireless 192.168.43.1:5555
-   ```
-
-Caveats: PC internet goes through the phone's mobile data while connected to the hotspot; turn hotspot off when done. ADB TCP must have been enabled once while USB was connected.
-
-### 4.4 Android Wireless debugging (Android 11+)
-
-If USB is unavailable and `adb tcpip 5555` is not active:
+If USB is unavailable and `adb tcpip 5555` is not active (for example after a phone reboot with no USB cable):
 
 1. On the phone: **Settings → Developer options → Wireless debugging → ON**.
 2. Tap **Pair device with pairing code**. Note the **IP:pairing_port** and 6-digit code.
@@ -183,41 +209,80 @@ If USB is unavailable and `adb tcpip 5555` is not active:
    phone-wireless <phone-ip>:<debug_port>
    ```
    Use the **IP:port shown on the Wireless debugging screen** (not the pairing port) for `adb connect`.
-4. `phone-wireless` verifies the device and restarts the mirror service.
-
-Notes:
-
-- Wireless debugging port changes; repeat pairing/connect if it changes or after reboot.
-- If mDNS works on the network, `adb mdns services` may show the service; otherwise enter the IP:port manually.
+4. Wireless debugging usually requires phone Wi-Fi (it does not work over the phone's own hotspot alone).
 
 ### 4.5 Bluetooth
 
-ADB/scrcpy does **not** support screen mirroring over Bluetooth on stock Android. Bluetooth is not a reliable fallback for this setup. Use USB, Wi-Fi, phone hotspot, or Wireless debugging instead.
+ADB/scrcpy does **not** support screen mirroring over Bluetooth on stock Android. Use USB, phone hotspot, Wi-Fi, or Wireless debugging instead.
 
-### 4.6 Multiple fallback order used by the daemon
+### 4.6 Automatic fallback order
 
 `phone-mirror-daemon` tries, in order:
 
 1. USB device
-2. An already-connected wireless ADB device (e.g. Wireless debugging port)
-3. Saved phone Wi-Fi IP on port `5555`
-4. PC default gateway on port `5555` (phone hotspot)
+2. An already-connected wireless ADB device
+3. Last used phone IP (`last_ip`), then other known IPs (`known_ips`)
+4. PC default gateway on port `5555` (the phone when connected to its hotspot)
+
+Over Wi-Fi/hotspot the mirror uses `--max-size=960 --video-bit-rate=6M --max-fps=30` for smoother video; over USB it uses `--max-size=1024`.
 
 ---
 
 ## 5. After phone restart or shutdown
 
-### With USB connected
+### With USB connected to the PC
 
 1. Phone boots; USB debugging stays authorized.
-2. Service detects phone and reopens scrcpy.
-3. If Swipe lock screen appears, swipe up with mouse or run `phone-unlock`.
+2. The service detects the phone and reopens scrcpy.
+3. If the lock screen appears, swipe up with the mouse or run `phone-unlock`.
 
-### Without USB cable
+### On charger with hotspot / Wi-Fi
 
-- While the phone remains powered on and on reachable Wi-Fi, `phone-mirror`/`phone-wireless` reconnects using saved IP.
-- **Limitation after a phone reboot with no cable:** Android resets `adb tcpip 5555` on reboot. There is no non-root way to keep it active automatically. Plug USB in once to let the daemon re-enable it, then unplug; or use Wireless debugging/hotspot as above.
-- Keep the phone's Swipe lock screen visible in scrcpy; unlock from PC.
+- While the phone stays powered on and its hotspot or Wi-Fi is reachable, the PC reconnects using the saved IPs/gateway.
+- **Limitation after a phone reboot without USB:** Android resets `adb tcpip 5555` on reboot. Plug USB in once to let the daemon re-enable it, then unplug; or use Wireless debugging (which needs phone Wi-Fi, not just hotspot).
+- If the phone is on hotspot and reboots, the PC may need to reconnect to the hotspot Wi-Fi after the phone boots.
+
+---
+
+## 5.1 Pause and resume to save battery
+
+When you do not need the mirror, pause it to save phone battery and mobile data.
+
+### Pause (disconnect)
+
+```bash
+phone-pause
+```
+
+This:
+- stops the local mirror service (closes the mirror window),
+- stops scrcpy in the remote Chrome Remote Desktop session,
+- disconnects ADB over Wi-Fi/hotspot (USB is left alone),
+- creates the `~/.local/state/phone-mirror/paused` flag so both sessions stay paused.
+
+Then, for maximum saving:
+- Turn **Mobile hotspot OFF** on the phone (Settings → Connections → Mobile hotspot and tethering).
+- Or turn phone Wi-Fi off if you were using Wi-Fi.
+
+> **Important:** if the PC is using the phone hotspot as its internet connection, turning the hotspot off also disconnects the PC from the internet (Chrome Remote Desktop will go offline). The PC will reconnect to the hotspot when you turn it back on.
+
+### Resume (reconnect)
+
+1. Turn the phone hotspot **ON** again (or connect the PC and phone to the same Wi-Fi, or plug in USB).
+2. Wait for the PC to connect to **<HOTSPOT_SSID>** (or USB).
+3. On the PC, run:
+   ```bash
+   phone-resume
+   ```
+   It reconnects ADB, restarts the mirror, and wakes/unlocks the phone screen.
+
+### Even simpler: toggle the hotspot
+
+If you do not run `phone-pause`, you can just turn the phone hotspot **OFF** and later **ON**:
+- OFF → ADB drops and the mirror window closes on its own.
+- ON → PC reconnects to the hotspot; the mirror service finds the gateway and reopens automatically. Wait 10–20 seconds.
+
+The same works for USB: unplug to pause, plug in to resume. Use `phone-unlock` (or F10) if the phone screen is off after resuming.
 
 ---
 
@@ -273,7 +338,18 @@ adb devices -l
 
 - Missing: check USB cable/reconnect; if phone rebooted, keep USB connected.
 - `unauthorized`: unplug/replug; check for authorization prompt. Previously authorized keys usually persist.
-- Wi-Fi: verify phone Wi-Fi is on and IP is reachable (`ping <ip>`), then run `phone-wireless`.
+- Hotspot: make sure the phone hotspot is ON and the PC Wi-Fi is connected to `<HOTSPOT_SSID>`; then run:
+  ```bash
+  ip route | awk '$1=="default"{print $3}'
+  phone-wireless
+  phone-resume
+  ```
+- Wi-Fi: verify phone Wi-Fi is on and the IP is reachable (`ping <ip>`), then run `phone-wireless`.
+- Paused? Check and resume:
+  ```bash
+  ls ~/.local/state/phone-mirror/paused
+  phone-resume
+  ```
 
 ### Arrow keys / Esc / F9 not working
 
@@ -379,11 +455,15 @@ Enter your Ubuntu password when prompted. The `.deb` is already saved at `~/Down
 
 - Keep the PC plugged in and online; AC suspend is already disabled (`sleep-inactive-ac-type = nothing`).
 - `phone-gateway-awake.service` blocks suspend for both idle and lid close, so you can close the laptop lid while leaving it as a gateway. Check it with `systemd-inhibit --list`. To allow normal sleep again: `systemctl --user stop phone-gateway-awake.service`.
-- Keep the phone connected by USB for reliability (or Wi-Fi/hotspot with `phone-wireless`).
+- Current remote-access setup uses the phone's hotspot (`<HOTSPOT_SSID>`) for both phone ADB and PC internet. Keep the phone hotspot ON and the phone on a charger while you need remote access.
+- For remote access, the PC's wifi should stay connected to `<HOTSPOT_SSID>` (or another network with internet). If the PC is on campus Wi-Fi instead, connect the phone to the same Wi-Fi and run `phone-wireless`.
 - User lingering is enabled, and `phone-mirror` / `phone-nav` services auto-start.
 - The remote X11 session uses `~/.local/bin/phone-remote-session` via `~/.chrome-remote-desktop-session`; it starts Openbox, `phone-nav`, and scrcpy fullscreen automatically, and restarts them if they exit.
+- The remote session forces `--hwdec=disabled` because the Chrome Remote Desktop X server renders a green rectangle with VA-API hardware decoding.
+- The remote session uses the same Wi-Fi-tuned video settings (`960` / `6M` / `30 fps`) and reconnects over hotspot/Wi-Fi automatically.
 - After a PC reboot, the Chrome Remote Desktop host starts as a system service. You can connect without logging in locally; the session starts the phone mirror itself.
 - The local and remote sessions discover the correct X authorization automatically (`phone-xauth`), so starting a remote session does not break the local `Esc`/arrow keys.
+- `phone-pause` also pauses the remote mirror; `phone-resume` (run locally on the PC) brings both back. If you only turn the phone hotspot off/on, the remote session reconnects by itself.
 - To remove remote access later, open https://remotedesktop.google.com/access and remove/disable the computer, or change the PIN.
 
 ### Security
@@ -396,7 +476,8 @@ Enter your Ubuntu password when prompted. The `.deb` is already saved at `~/Down
 ## 10. Notes
 
 - Audio mirroring is disabled for stability (remove `--no-audio` to enable).
-- Video uses `--max-size=1024` for smoother USB/Wi-Fi mirroring.
-- `--stay-awake` keeps the phone awake while charging over USB.
+- USB video uses `--max-size=1024`; Wi-Fi/hotspot uses `--max-size=960 --video-bit-rate=6M --max-fps=30` for smoother mirroring.
+- `--stay-awake` keeps the phone awake while charging (AC or USB). If the screen was off during a pause, run `phone-unlock`/F10 or `phone-resume` wakes it.
 - Only one PC should control the phone's ADB session at a time.
+- `known_ips` currently contains `<HOTSPOT_IP>` (hotspot gateway) and `<PHONE_WIFI_IP>` (campus Wi-Fi).
 - The public repo copy of this guide uses placeholder device serial/IP; your local setup has the real values.

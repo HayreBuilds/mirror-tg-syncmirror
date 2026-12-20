@@ -10,6 +10,8 @@ SCRCPY_BIN="$HOME/.local/bin/scrcpy"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/phone-mirror"
 mkdir -p "$STATE_DIR"
 LAST_IP_FILE="$STATE_DIR/last_ip"
+PAUSED_FILE="$STATE_DIR/paused"
+KNOWN_IPS_FILE="$STATE_DIR/known_ips"
 WIFI_PORT=5555
 
 # Wait until the X server for this remote session is ready.
@@ -61,24 +63,53 @@ wifi_ip_of() {
 gateway() {
   ip route 2>/dev/null | awk '$1=="default" {print $3; exit}'
 }
+remember_ip() {
+  local ip="$1"
+  [ -z "$ip" ] && return 0
+  echo "$ip" > "$LAST_IP_FILE"
+  grep -qxF "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
+}
+candidate_ips() {
+  {
+    cat "$LAST_IP_FILE" 2>/dev/null
+    cat "$KNOWN_IPS_FILE" 2>/dev/null
+    gateway
+  } | awk 'NF && !seen[$0]++'
+}
+try_connect_wifi() {
+  local ip="$1"
+  [ -z "$ip" ] && return 1
+  if "$ADB_BIN" devices 2>/dev/null | awk -v t="${ip}:${WIFI_PORT}" 'NR>1 && $1==t && $2=="device" {f=1} END{exit !f}'; then
+    return 0
+  fi
+  timeout 4 "$ADB_BIN" connect "${ip}:${WIFI_PORT}" >/dev/null 2>&1 || true
+  sleep 1
+  if "$ADB_BIN" devices 2>/dev/null | awk -v t="${ip}:${WIFI_PORT}" 'NR>1 && $1==t && $2=="device" {f=1} END{exit !f}'; then
+    remember_ip "$ip"
+    return 0
+  fi
+  "$ADB_BIN" disconnect "${ip}:${WIFI_PORT}" >/dev/null 2>&1 || true
+  return 1
+}
 
 while true; do
+  if [ -f "$PAUSED_FILE" ]; then
+    sleep 3
+    continue
+  fi
+
   TARGET="$(usb_serial)"
   if [ -z "$TARGET" ]; then
     TARGET="$(existing_tcp)"
   fi
   if [ -z "$TARGET" ]; then
-    IP="$(cat "$LAST_IP_FILE" 2>/dev/null || true)"
-    GW="$(gateway)"
-    for cand in "$IP" "$GW"; do
-      [ -z "$cand" ] && continue
-      timeout 6 "$ADB_BIN" connect "${cand}:${WIFI_PORT}" >/dev/null 2>&1 || true
-      sleep 1
-      if "$ADB_BIN" devices 2>/dev/null | awk -v t="${cand}:${WIFI_PORT}" 'NR>1 && $1==t && $2=="device" {f=1} END{exit !f}'; then
-        TARGET="${cand}:${WIFI_PORT}"
+    while read -r CAND; do
+      [ -z "$CAND" ] && continue
+      if try_connect_wifi "$CAND"; then
+        TARGET="${CAND}:${WIFI_PORT}"
         break
       fi
-    done
+    done < <(candidate_ips)
   fi
 
   if [ -z "$TARGET" ]; then
@@ -86,18 +117,25 @@ while true; do
     continue
   fi
 
-  # Keep the saved Wi-Fi IP fresh when USB is available.
+  # Keep known Wi-Fi IPs fresh when USB is available.
   USB="$(usb_serial)"
   if [ -n "$USB" ]; then
     IP="$(wifi_ip_of "$USB")"
-    [ -n "$IP" ] && echo "$IP" > "$LAST_IP_FILE"
+    [ -n "$IP" ] && remember_ip "$IP"
+  fi
+
+  # Lighter video over Wi-Fi/hotspot; full quality over USB.
+  if [[ "$TARGET" == *:* ]]; then
+    VIDEO_ARGS=(--max-size=960 --video-bit-rate=6M --max-fps=30)
+  else
+    VIDEO_ARGS=(--max-size=1024)
   fi
 
   echo "[$(date '+%F %T')] remote session starting scrcpy on $TARGET" >> /tmp/phone-remote-session.log
   # The Chrome Remote Desktop X server has no working VA-API/DMA-BUF path,
   # so hardware decoding renders a green rectangle. Force software decoding.
   "$SCRCPY_BIN" -s "$TARGET" \
-    --stay-awake --no-audio --max-size=1024 --hwdec=disabled --fullscreen \
+    --stay-awake --no-audio "${VIDEO_ARGS[@]}" --hwdec=disabled --fullscreen \
     --window-title="Phone (Galaxy A24)"
   sleep 3
 done
