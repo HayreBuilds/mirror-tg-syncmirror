@@ -18,7 +18,7 @@ Installed parts:
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
 - **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
 - **Stay-awake service:** `phone-gateway-awake.service` (blocks suspend and lid-close suspend)
-- **Wi-Fi polkit rule:** `/etc/polkit-1/rules.d/50-hayredin-wifi-no-prompt.rules` (no password prompt for Wi-Fi scan/control)
+- **Wi-Fi/NetworkManager polkit rule:** `/etc/polkit-1/rules.d/50-hayredin-wifi-no-prompt.rules` (no password prompt for Wi-Fi scan/control/network settings/secrets)
 - **Saved phone IPs:** `~/.local/state/phone-mirror/last_ip`, `known_ips`
   - Current hotspot (SSID `<HOTSPOT_SSID>`): `<HOTSPOT_IP>` (PC gateway while connected to hotspot)
   - Campus Wi-Fi (AAU-CNCS-Staff): `<PHONE_WIFI_IP>`
@@ -361,7 +361,7 @@ adb devices -l
 
 ### Wi-Fi scan keeps asking for a password
 
-**Symptom:** A polkit dialog “Authentication is required to scan for Wi-Fi networks” appears repeatedly (about every 15 seconds), especially in the Chrome Remote Desktop session. It is caused by the GNOME Settings **Wi-Fi** panel (`gnome-control-center wifi`) left open and repeatedly requesting `org.freedesktop.NetworkManager.wifi.scan`.
+**Symptom:** A polkit dialog “Authentication is required…” appears while using Wi-Fi settings or `nmcli` — for example “scan for Wi-Fi networks” or “System policy prevents modification of network settings for all users”. It happens especially in the Chrome Remote Desktop session because polkit treats that session as non-local/non-active, so the usual Ubuntu rule does not apply. GNOME Settings left open can also rescan repeatedly.
 
 **Fix (already installed):**
 
@@ -372,7 +372,13 @@ sudo systemctl restart polkit
 pkill -f 'gnome-control-center wifi' || true
 ```
 
-The rule allows only user `hayredin` to run `wifi.scan`, `network-control`, and `enable-disable-wifi` without prompts. It does not store any password. After installing, normal `nmcli device wifi scan` / GNOME Wi-Fi settings work without asking for a password again.
+The rule allows only user `hayredin` to perform any `org.freedesktop.NetworkManager.*` action without a password prompt, including:
+- `wifi.scan` (scanning)
+- `network-control` (connect/disconnect)
+- `enable-disable-wifi` (Wi-Fi toggle)
+- `settings.modify.system` (network settings and reading saved Wi-Fi secrets, e.g. `nmcli -s -g 802-11-wireless-security.psk ...`)
+
+It does not store any password. After installing, GNOME Wi-Fi settings and `nmcli` work without asking for a password again.
 
 ### Arrow keys / Esc / F9 not working
 

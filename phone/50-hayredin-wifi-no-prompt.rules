@@ -1,11 +1,11 @@
-// Allow user hayredin to scan/control Wi-Fi without repeated polkit prompts.
+// Allow user hayredin to use NetworkManager (Wi-Fi scan, connect, modify settings,
+// and read saved connection secrets) without polkit password prompts, including
+// from the Chrome Remote Desktop session.
 // Install: sudo install -m 644 phone/50-hayredin-wifi-no-prompt.rules /etc/polkit-1/rules.d/
 //          sudo systemctl restart polkit
 polkit.addRule(function(action, subject) {
     if (subject.user == "hayredin" &&
-        (action.id == "org.freedesktop.NetworkManager.wifi.scan" ||
-         action.id == "org.freedesktop.NetworkManager.network-control" ||
-         action.id == "org.freedesktop.NetworkManager.enable-disable-wifi")) {
+        action.id.indexOf("org.freedesktop.NetworkManager.") == 0) {
         return polkit.Result.YES;
     }
 });
