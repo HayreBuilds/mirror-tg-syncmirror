@@ -18,12 +18,13 @@ Installed parts:
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
 - **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
 - **Stay-awake service:** `phone-gateway-awake.service` (blocks suspend and lid-close suspend)
+- **Wi-Fi polkit rule:** `/etc/polkit-1/rules.d/50-hayredin-wifi-no-prompt.rules` (no password prompt for Wi-Fi scan/control)
 - **Saved phone IPs:** `~/.local/state/phone-mirror/last_ip`, `known_ips`
   - Current hotspot (SSID `<HOTSPOT_SSID>`): `<HOTSPOT_IP>` (PC gateway while connected to hotspot)
   - Campus Wi-Fi (AAU-CNCS-Staff): `<PHONE_WIFI_IP>`
   - ADB TCP port: `5555`
 
-**Current working setup:** phone on charger, mobile hotspot **<HOTSPOT_SSID>** ON, PC connected to **<HOTSPOT_SSID>**, ADB over `<HOTSPOT_IP>:5555`. The mirror uses Wi-Fi-tuned settings (`960` max size, `6M` bitrate, `30 fps`).
+**Current working setup:** USB cable connected (`<PHONE_SERIAL>`), phone mirror and remote mirror running over USB. PC Wi-Fi is on campus Wi-Fi; the phone hotspot (`<HOTSPOT_SSID>`) and same-network Wi-Fi still work as fallbacks. Over USB the mirror uses `--max-size=1024`; over Wi-Fi/hotspot it uses `960` / `6M` / `30 fps`.
 
 **Lock screen:** Swipe only (no pattern/PIN/password). Fingerprints were removed when switched to Swipe.
 
@@ -357,6 +358,21 @@ adb devices -l
   ls ~/.local/state/phone-mirror/paused
   phone-resume
   ```
+
+### Wi-Fi scan keeps asking for a password
+
+**Symptom:** A polkit dialog “Authentication is required to scan for Wi-Fi networks” appears repeatedly (about every 15 seconds), especially in the Chrome Remote Desktop session. It is caused by the GNOME Settings **Wi-Fi** panel (`gnome-control-center wifi`) left open and repeatedly requesting `org.freedesktop.NetworkManager.wifi.scan`.
+
+**Fix (already installed):**
+
+```bash
+# Repo path: phone/50-hayredin-wifi-no-prompt.rules
+sudo install -m 644 phone/50-hayredin-wifi-no-prompt.rules /etc/polkit-1/rules.d/
+sudo systemctl restart polkit
+pkill -f 'gnome-control-center wifi' || true
+```
+
+The rule allows only user `hayredin` to run `wifi.scan`, `network-control`, and `enable-disable-wifi` without prompts. It does not store any password. After installing, normal `nmcli device wifi scan` / GNOME Wi-Fi settings work without asking for a password again.
 
 ### Arrow keys / Esc / F9 not working
 
