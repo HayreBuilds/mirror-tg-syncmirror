@@ -143,6 +143,7 @@ while true; do
   log "starting scrcpy on $TARGET"
   "$SCRCPY_BIN" -s "$TARGET" \
     --stay-awake --no-audio "${VIDEO_ARGS[@]}" \
+    --mouse-bind=+hsn:++++ \
     --window-title="Phone (Galaxy A24)" \
     --window-x=480 --window-y=10 &
   SCRCPY_PID=$!

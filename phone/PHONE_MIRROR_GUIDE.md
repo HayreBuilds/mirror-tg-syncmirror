@@ -58,7 +58,8 @@ That restarts the mirror service and puts the window back at the visible positio
 
 | Action | Keyboard / mouse |
 |---|---|
-| **Back (real Android Back)** | **Esc**, **Alt + B**, **Alt + Backspace**, or **right-click** |
+| **Back (real Android Back)** | **Esc**, **Alt + B**, or **Alt + Backspace** |
+| Right-click | Forwarded to Android (context menu / selection; Shift+right-click too) |
 | Home | **Alt + H** or middle-click |
 | Recent apps | **Alt + S** or 4th mouse click |
 | Fullscreen | **F11** |
@@ -89,6 +90,8 @@ Notes:
 
 - **Esc** and the other keys are only intercepted when the mirror window is focused, so typing in other PC apps is unaffected.
 - All previous scrcpy shortcuts remain intact (Alt+B, Alt+H, Alt+S, F11, Alt+O, etc.).
+- Right-click is sent to Android as a secondary click (useful for context menus/selection). Use **Esc**, **Alt + B**, or **Alt + Backspace** for Back.
+- On laptops where **F9/F10** are media keys, press **Fn + F9** / **Fn + F10** (or use **Alt + O** / **Alt + Shift + O**). The phone's own double-tap-to-wake/sleep gesture is not triggered by scrcpy clicks.
 - Back goes **one page back**. If the current app has no previous page, Android exits to the Home screen — that is normal smartphone Back behavior. The edge-swipe back gesture does the same thing.
 - Mouse wheel over the mirror window also scrolls in many apps; drag with the mouse for touch scrolling.
 - `Alt + Q` closes the window, but the service reopens it after a few seconds. To stop it, stop the service.

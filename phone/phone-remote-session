@@ -136,6 +136,7 @@ while true; do
   # so hardware decoding renders a green rectangle. Force software decoding.
   "$SCRCPY_BIN" -s "$TARGET" \
     --stay-awake --no-audio "${VIDEO_ARGS[@]}" --hwdec=disabled --fullscreen \
+    --mouse-bind=+hsn:++++ \
     --window-title="Phone (Galaxy A24)"
   sleep 3
 done

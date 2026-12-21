@@ -18,4 +18,4 @@ if ! "$ADB_BIN" devices | awk 'NR>1 && $2=="device" {found=1} END{exit !found}';
   echo "No authorized Android device found. Connect the phone by USB and check 'adb devices'."
   exit 1
 fi
-exec "$HOME/.local/bin/scrcpy" --stay-awake --no-audio --max-size=1024 --window-title="Phone (Galaxy A24)" --window-x=480 --window-y=10 "$@"
+exec "$HOME/.local/bin/scrcpy" --stay-awake --no-audio --max-size=1024 --mouse-bind=+hsn:++++ --window-title="Phone (Galaxy A24)" --window-x=480 --window-y=10 "$@"
