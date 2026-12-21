@@ -5,7 +5,7 @@ This PC mirrors and controls the Samsung Galaxy A24 (`SM-A245F`) using **scrcpy*
 Installed parts:
 
 - **Mirror service:** `phone-mirror.service` (auto-reconnect)
-- **Keyboard navigation service:** `phone-nav.service` (arrows, Esc, F9/F10)
+- **Keyboard navigation service:** `phone-nav.service` (arrows, Esc, Home, Windows/Super=Recent apps, Alt shortcuts, F9/F10)
 - **Launcher:** `phone-mirror`
 - **Wireless reconnect helper:** `phone-wireless`
 - **Pause / resume (battery saving):** `phone-pause`, `phone-resume`
@@ -60,8 +60,9 @@ That restarts the mirror service and puts the window back at the visible positio
 |---|---|
 | **Back (real Android Back)** | **Esc**, **Alt + B**, or **Alt + Backspace** |
 | Right-click | Forwarded to Android (context menu / selection; Shift+right-click too) |
-| Home | **Alt + H** or middle-click |
-| Recent apps | **Alt + S** or 4th mouse click |
+| Home | **Alt + H**, **Home key**, or middle-click |
+| Recent apps | **Alt + S**, **Windows/Super key**, or 4th mouse click |
+| Notifications | **Alt + N** or 5th mouse click |
 | Fullscreen | **F11** |
 | Rotate display left/right | **Alt + Left** / **Alt + Right** |
 | Rotate phone screen | **Alt + R** |
@@ -81,17 +82,24 @@ That restarts the mirror service and puts the window back at the visible positio
 |---|---|
 | **Up / Down** | Swipe to scroll up / down |
 | **Left / Right** | Swipe to navigate left / right (previous / next) |
-| **Esc** | Real Android **Back** (`KEYCODE_BACK`) — one page back at a time |
-| **F9** | Turn phone screen off |
-| **F10** | Wake phone and swipe-unlock |
-| **Alt + O** / **Alt + Shift + O** | scrcpy screen off / on (still works) |
+| **Esc** / **Alt + B** | Real Android **Back** (`KEYCODE_BACK`) — one page back at a time |
+| **Home key** / **Alt + H** | Android Home |
+| **Windows/Super key** / **Alt + S** | Recent apps |
+| **Alt + N** | Notifications |
+| **Alt + O** | Turn phone screen off |
+| **Alt + Shift + O** | Wake phone and swipe-unlock (screen on) |
+| **F9** | Turn phone screen off (if F-keys are not media keys) |
+| **F10** | Wake phone and swipe-unlock (if F-keys are not media keys) |
 
 Notes:
 
 - **Esc** and the other keys are only intercepted when the mirror window is focused, so typing in other PC apps is unaffected.
+- The **Windows/Super key** is temporarily remapped to Recent apps only while the mirror window is focused; it is restored to normal when you switch away.
 - All previous scrcpy shortcuts remain intact (Alt+B, Alt+H, Alt+S, F11, Alt+O, etc.).
-- Right-click is sent to Android as a secondary click (useful for context menus/selection). Use **Esc**, **Alt + B**, or **Alt + Backspace** for Back.
-- On laptops where **F9/F10** are media keys, press **Fn + F9** / **Fn + F10** (or use **Alt + O** / **Alt + Shift + O**). The phone's own double-tap-to-wake/sleep gesture is not triggered by scrcpy clicks.
+- Right-click is sent to Android as a secondary click (context menu / selection). Use **Esc**, **Alt + B**, or **Alt + Backspace** for Back.
+- In Telegram, right-click a message → left-click **Select** → left-click items while scrolling to select multiple media. Android/Telegram does not support PC-style click-and-drag rectangle selection or Shift-click range selection.
+- On laptops where **F9/F10** are media keys, press **Fn + F9** / **Fn + F10**, or use **Alt + O** / **Alt + Shift + O**. The phone's own double-tap-to-wake/sleep gesture is not triggered by scrcpy clicks.
+- Middle-click / 4th-click / 5th-click are **mouse buttons**, not keyboard keys. Keyboard equivalents are **Alt + H**, **Alt + S**, and **Alt + N** (or the **Home** and **Windows/Super** keys).
 - Back goes **one page back**. If the current app has no previous page, Android exits to the Home screen — that is normal smartphone Back behavior. The edge-swipe back gesture does the same thing.
 - Mouse wheel over the mirror window also scrolls in many apps; drag with the mouse for touch scrolling.
 - `Alt + Q` closes the window, but the service reopens it after a few seconds. To stop it, stop the service.

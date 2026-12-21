@@ -3,13 +3,23 @@
 
 When the scrcpy window ("Phone (Galaxy A24)") has X11 focus:
   Up / Down / Left / Right -> touch swipes (scroll / navigate)
-  F9  -> turn phone screen off
+  Home key -> Android Home
+  Windows/Super key -> Recent apps (remapped while the mirror is focused)
+  Esc / Alt+B -> Android Back
+  Alt+H -> Home
+  Alt+S -> Recent apps
+  Alt+N -> Notifications
+  Alt+O -> turn phone screen off
+  Alt+Shift+O -> wake phone and swipe-unlock
+  F9 -> turn phone screen off
   F10 -> wake phone and swipe-unlock
 
-All other keys and scrcpy shortcuts (Alt+B, Alt+H, F11, Alt+O, ...) are
-untouched because only the keys above are grabbed while scrcpy is focused.
+Only these keys are grabbed while scrcpy is focused, so typing in other PC
+apps is unaffected.
 """
+import atexit
 import os
+import signal
 import subprocess
 import time
 
@@ -30,6 +40,18 @@ ACTIONS = {
     "F9": ("sleep",),
     "F10": ("unlock",),
     "Escape": ("back",),
+    "Home": ("home",),
+}
+
+# Alt + key combinations handled directly (reliable even if scrcpy misses them).
+# X11: Alt = Mod1Mask, Shift = ShiftMask.
+COMBOS = {
+    ("o", X.Mod1Mask): ("sleep",),
+    ("o", X.Mod1Mask | X.ShiftMask): ("unlock",),
+    ("h", X.Mod1Mask): ("home",),
+    ("s", X.Mod1Mask): ("recents",),
+    ("n", X.Mod1Mask): ("notifications",),
+    ("b", X.Mod1Mask): ("back",),
 }
 
 
@@ -65,23 +87,53 @@ def run_adb(args):
         log(f"adb failed: {exc}")
 
 
-def do_action(name):
-    act = ACTIONS.get(name)
+def do_action(act):
     if not act:
         return
-    if act[0] == "swipe":
+    kind = act[0]
+    if kind == "swipe":
         _, x1, y1, x2, y2, ms = act
         run_adb(["input", "swipe", str(x1), str(y1), str(x2), str(y2), str(ms)])
-    elif act[0] == "sleep":
+    elif kind == "sleep":
         run_adb(["input", "keyevent", "KEYCODE_SLEEP"])
-    elif act[0] == "back":
+    elif kind == "back":
         run_adb(["input", "keyevent", "KEYCODE_BACK"])
-    elif act[0] == "unlock":
+    elif kind == "home":
+        run_adb(["input", "keyevent", "KEYCODE_HOME"])
+    elif kind == "recents":
+        run_adb(["input", "keyevent", "KEYCODE_APP_SWITCH"])
+    elif kind == "notifications":
+        run_adb(["cmd", "statusbar", "expand-notifications"])
+    elif kind == "unlock":
         try:
             subprocess.run([UNLOCK], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=8)
         except Exception as exc:
             log(f"unlock failed: {exc}")
+
+
+def xmodmap_super(remap):
+    """While mirror is focused, make the Windows key a normal key (Menu),
+    so phone-nav can catch it as Recent apps. Restore real Super on unfocus."""
+    if remap:
+        args = [
+            "xmodmap",
+            "-e", "remove mod4 = Super_L Super_R Hyper_L",
+            "-e", "keycode 133 = Menu",
+            "-e", "keycode 134 = Menu",
+        ]
+    else:
+        args = [
+            "xmodmap",
+            "-e", "keycode 133 = Super_L",
+            "-e", "keycode 134 = Super_R",
+            "-e", "add mod4 = Super_L Super_R Hyper_L",
+        ]
+    try:
+        subprocess.run(args, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=2)
+    except Exception as exc:
+        log(f"xmodmap failed: {exc}")
 
 
 def main():
@@ -90,12 +142,27 @@ def main():
     root.change_attributes(event_mask=X.KeyPressMask)
 
     keycodes = {}
-    for name in ACTIONS:
+    for name, act in ACTIONS.items():
         sym = XK.string_to_keysym(name)
         kc = d.keysym_to_keycode(sym)
         if kc:
-            keycodes[kc] = name
+            keycodes[kc] = act
+
+    super_keycodes = set()
+    for name in ("Super_L", "Super_R"):
+        kc = d.keysym_to_keycode(XK.string_to_keysym(name))
+        if kc:
+            super_keycodes.add(kc)
+
+    combo_keys = {}
+    for (sym_name, mask), act in COMBOS.items():
+        sym = XK.string_to_keysym(sym_name)
+        kc = d.keysym_to_keycode(sym)
+        if kc:
+            combo_keys[(kc, mask)] = act
+
     lock_masks = [0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask]
+    lock_clear = ~(X.LockMask | X.Mod2Mask)
 
     def is_scrcpy_focused():
         try:
@@ -127,9 +194,10 @@ def main():
         return False
 
     grabbed = False
+    remapped = False
 
     def grab():
-        nonlocal grabbed
+        nonlocal grabbed, remapped
         if grabbed:
             return
         for kc in keycodes:
@@ -138,13 +206,31 @@ def main():
                     root.grab_key(kc, mask, False, X.GrabModeAsync, X.GrabModeAsync)
                 except Exception:
                     pass
+        for (kc, mask) in combo_keys:
+            for lock in lock_masks:
+                try:
+                    root.grab_key(kc, mask | lock, False,
+                                  X.GrabModeAsync, X.GrabModeAsync)
+                except Exception:
+                    pass
+        for kc in super_keycodes:
+            for lock in lock_masks:
+                for mask in (0, X.Mod4Mask):
+                    try:
+                        root.grab_key(kc, mask | lock, False,
+                                      X.GrabModeAsync, X.GrabModeAsync)
+                    except Exception:
+                        pass
         d.sync()
+        if not remapped:
+            xmodmap_super(True)
+            remapped = True
         grabbed = True
-        log("grabbed arrow/F9/F10 keys for scrcpy focus")
+        log("grabbed navigation/Home/shortcut keys for scrcpy focus")
 
     def ungrab():
-        nonlocal grabbed
-        if not grabbed:
+        nonlocal grabbed, remapped
+        if not grabbed and not remapped:
             return
         for kc in keycodes:
             for mask in lock_masks:
@@ -152,26 +238,61 @@ def main():
                     root.ungrab_key(kc, mask)
                 except Exception:
                     pass
+        for (kc, mask) in combo_keys:
+            for lock in lock_masks:
+                try:
+                    root.ungrab_key(kc, mask | lock)
+                except Exception:
+                    pass
+        for kc in super_keycodes:
+            for lock in lock_masks:
+                for mask in (0, X.Mod4Mask):
+                    try:
+                        root.ungrab_key(kc, mask | lock)
+                    except Exception:
+                        pass
         d.sync()
+        if remapped:
+            xmodmap_super(False)
+            remapped = False
         grabbed = False
         log("released keys (scrcpy not focused)")
 
+    stop = False
+
+    def on_signal(signum, frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    atexit.register(lambda: xmodmap_super(False) if remapped else None)
+
+    # Start from a clean keymap in case a previous process was killed.
+    xmodmap_super(False)
+
     last_fire = {}
     log("phone-nav started")
-    while True:
+    while not stop:
         try:
             while d.pending_events():
                 ev = d.next_event()
                 if ev.type != X.KeyPress:
                     continue
-                name = keycodes.get(ev.detail)
-                if not name:
+                state = ev.state & lock_clear
+                act = combo_keys.get((ev.detail, state))
+                if not act:
+                    if ev.detail in super_keycodes and state in (0, X.Mod4Mask):
+                        act = ("recents",)
+                    elif state == 0:
+                        act = keycodes.get(ev.detail)
+                if not act:
                     continue
                 now = time.monotonic()
-                if now - last_fire.get(name, 0) < 0.18:
+                if now - last_fire.get(act, 0) < 0.18:
                     continue
-                last_fire[name] = now
-                do_action(name)
+                last_fire[act] = now
+                do_action(act)
             focused = is_scrcpy_focused()
             if focused:
                 grab()
@@ -180,6 +301,7 @@ def main():
         except Exception as exc:
             log(f"loop error: {exc}")
         time.sleep(0.06)
+    ungrab()
 
 
 if __name__ == "__main__":
