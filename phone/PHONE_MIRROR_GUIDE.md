@@ -17,7 +17,7 @@ Installed parts:
 - **Scripts:** `~/.local/bin/phone-*`
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
 - **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
-- **Stay-awake service:** `phone-gateway-awake.service` (blocks suspend and lid-close suspend)
+- **Stay-awake service:** `phone-gateway-awake.service` — optional; blocks suspend/lid-close for remote gateway use. **Disabled by default for battery life**; enable only while needed.
 - **Wi-Fi/NetworkManager polkit rule:** `/etc/polkit-1/rules.d/50-hayredin-wifi-no-prompt.rules` (no password prompt for Wi-Fi scan/control/network settings/secrets)
 - **Saved phone IPs:** `~/.local/state/phone-mirror/last_ip`, `known_ips`
   - Current hotspot (SSID `<HOTSPOT_SSID>`): `<HOTSPOT_IP>` (PC gateway while connected to hotspot)
@@ -424,6 +424,33 @@ sudo systemctl restart chrome-remote-desktop@hayredin.service
 journalctl --user -u phone-mirror.service -n 80 --no-pager
 ```
 
+### Laptop battery drains with lid closed / overheating
+
+**Main cause:** `phone-gateway-awake.service` uses `systemd-inhibit` to block both idle suspend and lid-close suspend (`handle-lid-switch`). If it is enabled, closing the lid does **not** sleep the laptop, so it keeps running and drains the battery.
+
+Check and disable it for normal use:
+
+```bash
+systemd-inhibit --list | grep -i phone-remote
+systemctl --user disable --now phone-gateway-awake.service
+```
+
+Enable it only when you actually need the PC to stay awake as a remote gateway:
+
+```bash
+systemctl --user enable --now phone-gateway-awake.service
+```
+
+Other battery/CPU notes:
+
+- Closing the scrcpy window does **not** stop `phone-mirror.service`; it reopens the mirror. Use `phone-pause` (or `systemctl --user stop phone-mirror.service`) when not mirroring.
+- Right after boot, `gnome-software`, `tracker-miner-fs-3`, and `packagekitd` may use CPU for a few minutes while indexing/checking updates; they normally settle.
+- The OpenCode agent/terminal also uses noticeable CPU while active; close it when finished.
+- Check the top CPU users with:
+  ```bash
+  ps -eo pid,pcpu,pmem,args --sort=-pcpu | head -n 15
+  ```
+
 ### Restart ADB server
 
 ```bash
@@ -494,7 +521,7 @@ Enter your Ubuntu password when prompted. The `.deb` is already saved at `~/Down
 ### Keep the gateway working
 
 - Keep the PC plugged in and online; AC suspend is already disabled (`sleep-inactive-ac-type = nothing`).
-- `phone-gateway-awake.service` blocks suspend for both idle and lid close, so you can close the laptop lid while leaving it as a gateway. Check it with `systemd-inhibit --list`. To allow normal sleep again: `systemctl --user stop phone-gateway-awake.service`.
+- `phone-gateway-awake.service` blocks suspend for both idle and lid close, so you can close the laptop lid while leaving it as a gateway. It is **disabled now** for battery life; enable it only while remote access is needed: `systemctl --user enable --now phone-gateway-awake.service`. Check with `systemd-inhibit --list`; disable again with `systemctl --user disable --now phone-gateway-awake.service`.
 - Current remote-access setup uses the phone's hotspot (`<HOTSPOT_SSID>`) for both phone ADB and PC internet. Keep the phone hotspot ON and the phone on a charger while you need remote access.
 - For remote access, the PC's wifi should stay connected to `<HOTSPOT_SSID>` (or another network with internet). If the PC is on campus Wi-Fi instead, connect the phone to the same Wi-Fi and run `phone-wireless`.
 - User lingering is enabled, and `phone-mirror` / `phone-nav` services auto-start.
