@@ -1,0 +1,23 @@
+[Unit]
+Description=AnyDesk tray and user-level local service (user session)
+Documentation=https://support.anydesk.com/docs/command-line-interface-for-linux
+After=graphical-session.target network-online.target
+Wants=network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/hayredin
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+ExecStart=/home/hayredin/.local/bin/anydesk --tray
+# AnyDesk's user-level local service may auto-exit after CLI status queries or
+# when its tray control ends. Keep the tray/local service available by always
+# bringing it back when it exits normally or abnormally.
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=5
+
+[Install]
+WantedBy=gnome-session.target
