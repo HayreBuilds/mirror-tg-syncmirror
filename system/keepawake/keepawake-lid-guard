@@ -1,0 +1,228 @@
+#!/usr/bin/python3
+"""User-level guard for the HP lid-open airplane-mode quirk.
+
+On some HP laptops the embedded controller emits the KEY_WLAN scancode (e057)
+when the lid is opened.  Normally that is harmless because the lid-open event
+wakes the machine and the key is not delivered as a fresh radio toggle.  With
+``keepawake on`` the machine never suspends, so GNOME sees KEY_WLAN and turns
+on Airplane Mode (soft-blocking Wi-Fi).
+
+This daemon watches the lid.  If Wi-Fi was enabled when the lid closed and is
+disabled just after the lid opens, it re-enables the Wi-Fi radio.  If Wi-Fi was
+already disabled at lid close, it does nothing, preserving intentional
+airplane-mode/Wi-Fi-off state.  The permanent fix is to remap scancodes e057
+and e058 to KEY_UNKNOWN (240); when that is in place this guard is a no-op.
+"""
+
+import glob
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+DEFAULT_NMCLI = "/usr/bin/nmcli"
+DEFAULT_LID_GLOB = "/proc/acpi/button/lid/*/state"
+
+
+def env_float(name, default, minimum=0.0):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value < minimum:
+        return default
+    return value
+
+
+def log(message):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{stamp} keepawake-lid-guard: {message}", flush=True)
+
+
+def find_lid_path():
+    override = os.environ.get("KEEPAWAKE_GUARD_LID_STATE")
+    if override:
+        return override
+    paths = sorted(glob.glob(DEFAULT_LID_GLOB))
+    return paths[0] if paths else None
+
+
+def read_lid_state(path):
+    if not path:
+        return None
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip().lower() != "state":
+            continue
+        state = value.strip().lower()
+        if state in ("open", "closed"):
+            return state
+    return None
+
+
+def nmcli_base():
+    override = os.environ.get("KEEPAWAKE_GUARD_NMCLI")
+    if override:
+        return override
+    if os.path.exists(DEFAULT_NMCLI):
+        return DEFAULT_NMCLI
+    return shutil.which("nmcli") or "nmcli"
+
+
+def run_nmcli(nmcli, args, timeout):
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    try:
+        return subprocess.run(
+            [nmcli, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"nmcli {' '.join(args)} failed: {exc}")
+        return None
+
+
+def wifi_enabled(nmcli):
+    result = run_nmcli(nmcli, ["radio", "wifi"], timeout=5)
+    if result is None:
+        return None
+    if result.returncode != 0:
+        err = result.stderr.strip() or result.stdout.strip()
+        log(f"could not read Wi-Fi radio state (exit {result.returncode}): {err[:200]}")
+        return None
+    value = result.stdout.strip().lower()
+    if value == "enabled":
+        return True
+    if value == "disabled":
+        return False
+    log(f"unexpected 'nmcli radio wifi' output: {result.stdout.strip()!r}")
+    return None
+
+
+def set_wifi_on(nmcli):
+    result = run_nmcli(nmcli, ["radio", "wifi", "on"], timeout=10)
+    if result is None:
+        return False
+    if result.returncode != 0:
+        err = result.stderr.strip() or result.stdout.strip()
+        log(f"'nmcli radio wifi on' failed (exit {result.returncode}): {err[:200]}")
+        return False
+    return True
+
+
+def restore_wifi(nmcli, verify_delay, retry_delay, attempts):
+    for attempt in range(1, attempts + 1):
+        log(f"restoring Wi-Fi (attempt {attempt}/{attempts})")
+        nmcli_ok = set_wifi_on(nmcli)
+        if verify_delay > 0:
+            time.sleep(verify_delay)
+        state = wifi_enabled(nmcli)
+        if state is True:
+            log("Wi-Fi restored")
+            return True
+        log(
+            f"Wi-Fi restore attempt {attempt} failed "
+            f"(nmcli_ok={nmcli_ok}, state={state!r})"
+        )
+        if attempt < attempts and retry_delay > 0:
+            time.sleep(retry_delay)
+    return False
+
+
+def main():
+    nmcli = nmcli_base()
+    poll_interval = env_float("KEEPAWAKE_GUARD_POLL_INTERVAL", 0.2, 0.02)
+    watch_window = env_float("KEEPAWAKE_GUARD_WATCH_WINDOW", 4.0, 0.1)
+    verify_delay = env_float("KEEPAWAKE_GUARD_VERIFY_DELAY", 0.5, 0.0)
+    retry_delay = env_float("KEEPAWAKE_GUARD_RETRY_DELAY", 0.5, 0.0)
+    attempts = int(env_float("KEEPAWAKE_GUARD_RESTORE_ATTEMPTS", 2, 1.0))
+
+    lid_path = None
+    last_lid = None
+    wifi_at_close = False
+    watch_until = None
+
+    log("started")
+
+    while True:
+        if lid_path is None or not os.path.exists(lid_path):
+            new_path = find_lid_path()
+            if new_path:
+                lid_path = new_path
+            else:
+                time.sleep(1.0)
+                continue
+
+        state = read_lid_state(lid_path)
+        if state is None:
+            time.sleep(poll_interval)
+            continue
+
+        now = time.monotonic()
+
+        if last_lid is None:
+            last_lid = state
+            if state == "closed":
+                current_wifi = wifi_enabled(nmcli)
+                wifi_at_close = current_wifi is True
+                log(
+                    f"started while lid is closed ({lid_path}); "
+                    f"Wi-Fi enabled: {current_wifi}"
+                )
+            else:
+                log(f"started with lid open ({lid_path})")
+        elif state != last_lid:
+            if state == "closed":
+                current_wifi = wifi_enabled(nmcli)
+                wifi_at_close = current_wifi is True
+                watch_until = None
+                log(f"lid closed; recorded Wi-Fi enabled: {current_wifi}")
+            elif state == "open":
+                if wifi_at_close:
+                    watch_until = now + watch_window
+                    log(
+                        "lid opened; Wi-Fi was enabled at close, "
+                        f"watching for {watch_window:g}s"
+                    )
+                else:
+                    watch_until = None
+                    log(
+                        "lid opened; Wi-Fi was already disabled at close, "
+                        "leaving radio state alone"
+                    )
+            last_lid = state
+
+        if last_lid == "open" and watch_until is not None:
+            current_wifi = wifi_enabled(nmcli)
+            if current_wifi is False:
+                log(
+                    "Wi-Fi disabled just after lid open "
+                    "(phantom HP airplane-mode toggle)"
+                )
+                watch_until = None
+                restore_wifi(nmcli, verify_delay, retry_delay, attempts)
+            elif now >= watch_until:
+                watch_until = None
+                if current_wifi is True:
+                    log("watch window ended; Wi-Fi stayed enabled")
+                else:
+                    log("watch window ended; could not determine Wi-Fi state")
+
+        time.sleep(poll_interval)
+
+
+if __name__ == "__main__":
+    main()

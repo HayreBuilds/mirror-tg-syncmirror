@@ -16,7 +16,9 @@ Installed parts:
 - **ADB:** `~/Android/Sdk/platform-tools/adb`
 - **Scripts:** `~/.local/bin/phone-*`
 - **Services:** `~/.config/systemd/user/phone-mirror.service`, `phone-nav.service`
-- **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`)
+- **Remote access:** Chrome Remote Desktop host (`chrome-remote-desktop@hayredin.service`);
+  GNOME Remote Desktop (RDP, port 3389) and RustDesk are also configured — see
+  [`../system/remote-access/README.md`](../system/remote-access/README.md).
 - **Stay-awake service:** `phone-gateway-awake.service` — optional; blocks suspend/lid-close for remote gateway use. **Disabled by default for battery life**; enable only while needed.
 - **Wi-Fi/NetworkManager polkit rule:** `/etc/polkit-1/rules.d/50-hayredin-wifi-no-prompt.rules` (no password prompt for Wi-Fi scan/control/network settings/secrets)
 - **Saved phone IPs:** `~/.local/state/phone-mirror/last_ip`, `known_ips`

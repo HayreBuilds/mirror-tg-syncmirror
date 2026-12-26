@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore Wi-Fi after HP lid-open airplane-mode toggle (keepawake guard)
+After=default.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/.local/bin/keepawake-lid-guard
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

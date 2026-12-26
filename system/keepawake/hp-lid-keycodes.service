@@ -1,0 +1,12 @@
+[Unit]
+Description=Remap HP lid scancodes to KEY_UNKNOWN (prevent airplane-mode toggle)
+Wants=systemd-udev-settle.service
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/setkeycodes e057 240 e058 240
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

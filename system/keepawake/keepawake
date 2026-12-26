@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# Toggle lid-closed keep-awake + network stability for background agents.
+set -u
+
+UNIT="agent-keepalive.service"
+GUARD_UNIT="keepawake-lid-guard.service"
+LID_FIX_NAME="hp-lid-keycodes.service"
+LID_FIX_PATH="/etc/systemd/system/$LID_FIX_NAME"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/keepawake"
+STATE_FILE="$STATE_DIR/wifi-powersave.tsv"
+
+ps_num() {
+    case "$1" in
+        0|default) echo 0 ;;
+        1|ignore) echo 1 ;;
+        2|disable) echo 2 ;;
+        3|enable) echo 3 ;;
+        *) echo "$1" ;;
+    esac
+}
+
+unit_active() {
+    systemctl --user is-active --quiet "$UNIT" 2>/dev/null
+}
+
+guard_active() {
+    systemctl --user is-active --quiet "$GUARD_UNIT" 2>/dev/null
+}
+
+wifi_powersave_is_on() {
+    local dev="$1"
+    if command -v iw >/dev/null 2>&1; then
+        iw dev "$dev" get power_save 2>/dev/null | grep -qi 'Power save: on'
+    elif [ -x /usr/sbin/iw ]; then
+        /usr/sbin/iw dev "$dev" get power_save 2>/dev/null | grep -qi 'Power save: on'
+    else
+        return 1
+    fi
+}
+
+enable_wifi_keepalive() {
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
+    touch "$STATE_FILE"
+    chmod 600 "$STATE_FILE"
+
+    local line uuid type dev
+    while IFS=: read -r uuid type dev; do
+        [ "$type" = "802-11-wireless" ] || continue
+        [ -n "$uuid" ] || continue
+
+        local cur_keyword cur_num prev_saved
+        cur_keyword="$(nmcli -g 802-11-wireless.powersave connection show uuid "$uuid" 2>/dev/null || true)"
+        cur_num="$(ps_num "$cur_keyword")"
+        [ -n "$cur_num" ] || cur_num=0
+
+        # Remember the original setting once per profile.
+        if ! awk -F '\t' -v u="$uuid" '$1==u {found=1} END {exit !found}' "$STATE_FILE"; then
+            printf '%s\t%s\n' "$uuid" "$cur_num" >> "$STATE_FILE"
+        fi
+
+        if [ "$cur_num" != "2" ]; then
+            if ! nmcli connection modify uuid "$uuid" 802-11-wireless.powersave 2 >/dev/null 2>&1; then
+                echo "keepawake: warning: could not set Wi-Fi powersave off for $uuid" >&2
+                continue
+            fi
+            # Wi-Fi powersave cannot be changed with 'device reapply'; reconnect briefly.
+            if wifi_powersave_is_on "$dev"; then
+                local name
+                name="$(nmcli -g connection.id connection show uuid "$uuid" 2>/dev/null || true)"
+                if [ -n "$name" ]; then
+                    echo "keepawake: applying Wi-Fi power-save-off to '$name' (brief reconnect)..."
+                    timeout 25 nmcli connection up "$name" ifname "$dev" >/dev/null 2>&1 || \
+                        echo "keepawake: warning: reconnect for '$name' failed; setting will apply next time it connects" >&2
+                fi
+            fi
+        fi
+    done < <(nmcli -t -f UUID,TYPE,DEVICE connection show --active 2>/dev/null)
+}
+
+restore_wifi_settings() {
+    [ -f "$STATE_FILE" ] || return 0
+    local uuid prev
+    while IFS=$'\t' read -r uuid prev; do
+        [ -n "$uuid" ] || continue
+        # Restore only if the profile still exists.
+        if nmcli connection show uuid "$uuid" >/dev/null 2>&1; then
+            nmcli connection modify uuid "$uuid" 802-11-wireless.powersave "$prev" >/dev/null 2>&1 || true
+        fi
+    done < "$STATE_FILE"
+    rm -f "$STATE_FILE"
+}
+
+cmd_on() {
+    if ! systemctl --user start "$UNIT" 2>/dev/null; then
+        echo "keepawake: failed to start $UNIT" >&2
+        return 1
+    fi
+    if ! unit_active; then
+        echo "keepawake: $UNIT did not become active" >&2
+        return 1
+    fi
+
+    local guard_ok=1
+    if ! systemctl --user start "$GUARD_UNIT" 2>/dev/null || ! guard_active; then
+        guard_ok=0
+        echo "keepawake: warning: could not start $GUARD_UNIT; lid-open airplane-mode auto-restore is disabled" >&2
+    fi
+
+    enable_wifi_keepalive
+    echo "keepawake: ON"
+    echo "  - lid-close suspend and idle/sleep suspend are blocked"
+    echo "  - active Wi-Fi power saving disabled where possible"
+    if [ "$guard_ok" = 1 ]; then
+        echo "  - HP lid-open airplane-mode auto-restore guard active"
+    fi
+    echo "  - USB tethering / Ethernet stays managed by NetworkManager"
+}
+
+cmd_off() {
+    systemctl --user stop "$GUARD_UNIT" 2>/dev/null || true
+    systemctl --user stop "$UNIT" 2>/dev/null || true
+    restore_wifi_settings
+    echo "keepawake: OFF"
+    echo "  - normal lid-close / idle suspend behavior restored"
+    echo "  - HP lid-open airplane-mode auto-restore guard stopped"
+}
+
+cmd_status() {
+    local state="OFF"
+    if unit_active; then state="ON"; fi
+    echo "keepawake: $state"
+    if guard_active; then
+        echo "Lid-radio guard: active"
+    else
+        echo "Lid-radio guard: inactive"
+    fi
+    echo
+    systemd-inhibit --list 2>/dev/null | awk 'NR==1 || /agent-keepalive/' || true
+    echo
+    echo "Network:"
+    nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null | \
+        grep -E ':(wifi|ethernet):connected:' || true
+    echo "Default route:"
+    ip route show default 2>/dev/null || true
+    local dev
+    for dev in /sys/class/net/wl*; do
+        [ -d "$dev" ] || continue
+        dev="$(basename "$dev")"
+        if command -v iw >/dev/null 2>&1; then
+            echo "Wi-Fi $dev: $(iw dev "$dev" get power_save 2>/dev/null || true)"
+        elif [ -x /usr/sbin/iw ]; then
+            echo "Wi-Fi $dev: $(/usr/sbin/iw dev "$dev" get power_save 2>/dev/null || true)"
+        fi
+    done
+    if [ -f "$STATE_FILE" ] && [ -s "$STATE_FILE" ]; then
+        echo
+        echo "Saved Wi-Fi powersave settings:"
+        cat "$STATE_FILE"
+    fi
+}
+
+cmd_install_lid_fix() {
+    local -a root_cmd=()
+    if [ "$(id -u)" -ne 0 ]; then
+        if ! command -v sudo >/dev/null 2>&1; then
+            echo "keepawake: install-lid-fix requires root (sudo not found)" >&2
+            return 1
+        fi
+        root_cmd=(sudo)
+    fi
+
+    echo "keepawake: installing permanent HP lid scancode remap (sudo may prompt for your password)..."
+    if ! "${root_cmd[@]}" tee "$LID_FIX_PATH" >/dev/null <<'EOF'
+[Unit]
+Description=Remap HP lid scancodes to KEY_UNKNOWN (prevent airplane-mode toggle)
+Wants=systemd-udev-settle.service
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/setkeycodes e057 240 e058 240
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    then
+        echo "keepawake: failed to write $LID_FIX_PATH" >&2
+        return 1
+    fi
+    if ! "${root_cmd[@]}" chmod 0644 "$LID_FIX_PATH" ||
+       ! "${root_cmd[@]}" systemctl daemon-reload ||
+       ! "${root_cmd[@]}" systemctl enable "$LID_FIX_NAME" ||
+       ! "${root_cmd[@]}" systemctl restart "$LID_FIX_NAME"; then
+        echo "keepawake: failed to install/enable $LID_FIX_NAME" >&2
+        return 1
+    fi
+    if ! systemctl is-active --quiet "$LID_FIX_NAME"; then
+        echo "keepawake: $LID_FIX_NAME did not become active" >&2
+        return 1
+    fi
+
+    echo "keepawake: permanent lid fix installed and active"
+    echo "  - HP lid scancodes e057/e058 now map to KEY_UNKNOWN (240)"
+    echo "  - opening/closing the lid no longer toggles Airplane Mode"
+    echo "  - persistent across reboots; the lid-radio guard is now a harmless no-op"
+}
+
+case "${1:-status}" in
+    on)     cmd_on ;;
+    off)    cmd_off ;;
+    status) cmd_status ;;
+    install-lid-fix) cmd_install_lid_fix ;;
+    -h|--help|help)
+        cat <<'EOF'
+Usage: keepawake on|off|status|install-lid-fix
+
+  on      Prevent sleep/idle/lid-close suspend and disable Wi-Fi power saving
+          on the currently active Wi-Fi connection.
+  off     Remove the inhibitor and restore saved Wi-Fi settings.
+  status  Show current state and active network connections.
+  install-lid-fix
+          Install a root systemd service that remaps the HP lid scancodes
+          (e057/e058) to KEY_UNKNOWN, permanently preventing the lid-open
+          Airplane Mode toggle. Requires sudo.
+
+Run it before closing the laptop lid while your background agent is working.
+EOF
+        ;;
+    *)
+        echo "Usage: keepawake on|off|status|install-lid-fix" >&2
+        exit 2
+        ;;
+esac

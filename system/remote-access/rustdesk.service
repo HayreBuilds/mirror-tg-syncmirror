@@ -1,0 +1,19 @@
+[Unit]
+Description=RustDesk remote desktop server (user session)
+Documentation=https://rustdesk.com/docs/
+After=graphical-session.target network-online.target
+Wants=network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/hayredin
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/hayredin/.local/bin/rustdesk --server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=gnome-session.target
