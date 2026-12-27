@@ -162,20 +162,45 @@ credentials.
 
 ### To enable full unattended access (requires sudo)
 
-Install the official package system-wide and set a strong password:
+Keep the verified package at `~/Downloads/remote-access/anydesk_8.1.1-1_amd64.deb`
+(or use any path to the same `.deb`). Stop the user-level tray first so it does
+not conflict with the root service on port 7070, install the official package,
+set a strong password, and verify that a password hash was stored without
+printing it:
 
 ```bash
+# Stop and remove the user-level tray setup
+systemctl --user disable --now anydesk-tray.service
+rm -f ~/.local/bin/anydesk \
+  ~/.local/share/applications/anydesk.desktop \
+  ~/.config/systemd/user/anydesk-tray.service
+rm -rf ~/.local/opt/anydesk
+systemctl --user daemon-reload
+hash -r
+
+# Install AnyDesk system-wide and enable its root service
+sudo -v
+cd ~/Downloads/remote-access
 sudo apt install ./anydesk_8.1.1-1_amd64.deb
 sudo systemctl enable --now anydesk.service
-read -rs ADPW && printf '%s\n' "$ADPW" | sudo /usr/bin/anydesk --set-password
+
+# Set the Unattended Access password (input is hidden)
+read -rsp "New AnyDesk password: " ADPW; echo
+printf '%s\n' "$ADPW" | sudo /usr/bin/anydesk --set-password
 unset ADPW
-systemctl status anydesk.service
+
+# Verify password storage without printing the hash
+sudo grep -q '^ad\.anynet\.pwd_hash' /etc/anydesk/service.conf \
+  && echo "Password stored OK" || echo "Password NOT stored"
+
+# Check service and ID
+systemctl status anydesk.service --no-pager
+/usr/bin/anydesk --get-id; echo
+/usr/bin/anydesk --get-status; echo
 ```
 
-Then disable the duplicate user tray if present:
-`systemctl --user disable --now anydesk-tray.service`. Verify the password hash
-was written without printing it:
-`sudo grep -c '^ad\.anynet\.pwd_hash' /etc/anydesk/service.conf`.
+The system-wide package may assign a new AnyDesk ID; use the value printed by
+`/usr/bin/anydesk --get-id` when connecting from the phone.
 
 ### Notes and limitations
 
