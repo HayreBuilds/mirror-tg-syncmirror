@@ -1,19 +1,20 @@
-# Remote access to HayreX (Ubuntu 24.04, GNOME 46 Wayland)
+# Remote access to HayreX (Ubuntu 24.04, GNOME on Xorg)
 
-Three remote desktop options are present. None needs `sudo` for the current
-setup, and none exposes passwords in this repository.
+Three remote desktop options are configured. Credentials and passwords are not
+stored in plaintext in this repository.
 
 | Option | Best for | Transport | Works from | Credentials (local only) |
 | --- | --- | --- | --- | --- |
 | **GNOME Remote Desktop (RDP)** | Native Windows/macOS/Linux/phone RDP clients on the same LAN | RDP over TLS, port `3389` | Same network (or a VPN you add later) | `~/.local/state/remote-access/rdp-credentials.txt` |
 | **RustDesk** | Zero-config access from anywhere (NAT traversal via RustDesk relay) | RustDesk protocol | Any network, Windows/macOS/Linux/Android | `~/.local/state/remote-access/rustdesk-credentials.txt` |
-| **AnyDesk** (user-level tray only) | Outgoing connections; interactive incoming requests while logged in, if supported | AnyDesk protocol | Any network, Windows/macOS/Linux/Android | No stored password; read ID with `anydesk --get-id` |
+| **AnyDesk** (system-wide service) | Unattended access from anywhere, including before login | AnyDesk protocol | Any network, Windows/macOS/Linux/Android | Password was set locally (only its hash is stored under `/etc/anydesk/`); read ID with `/usr/bin/anydesk --get-id` |
 
-The first two attach to the **logged-in graphical session** and have stored
-passwords. AnyDesk's user-level tray starts with the desktop session but does
-**not** provide unattended access or login-screen access; see section 3. After
-a reboot, a local login is needed unless autologin is configured. Keep the PC
-awake while you need remote access (see below).
+GNOME RDP and RustDesk attach to the **logged-in graphical session**. AnyDesk
+runs as a root service and the desktop tray autostarts at login. On Linux,
+AnyDesk incoming sessions require an **X11** desktop session, so this machine's
+default session has been switched to **Ubuntu on Xorg** (`ubuntu-xorg`) with
+GDM autologin enabled; see section 3. Keep the PC awake while you need remote
+access (see section 4).
 
 ## 1. GNOME Remote Desktop (RDP) — primary LAN option
 
@@ -59,8 +60,10 @@ ss -ltnp | grep ':3389'
   Do not port-forward `3389` directly to the internet.
 - The self-signed certificate is expected; verify the fingerprint out-of-band
   if you need stronger assurance.
-- `gnome-remote-desktop` is GNOME's own implementation, so the desktop session
-  remains Wayland. A standard X11 RDP server (xrdp) is intentionally not used.
+- `gnome-remote-desktop` is GNOME's own implementation and works with either
+  the Xorg or Wayland session. On this machine the default session is Xorg so
+  AnyDesk also supports incoming connections. A standard X11 RDP server (xrdp)
+  is intentionally not used.
 
 ## 2. RustDesk — access from anywhere
 
@@ -112,88 +115,104 @@ the config using RustDesk's own storage format.
   using the machine key, matching `src/config/permanent_password.rs` in
   RustDesk 1.5.5.
 - RustDesk on Wayland may need a portal prompt or may capture through XWayland;
-  test the screen capture after first connecting. GNOME RDP is the reliable
-  choice for this Wayland desktop.
+  test the screen capture after first connecting. On the default Xorg session
+  it can capture the desktop directly. GNOME RDP also remains available as a
+  fallback.
 - The Android APK hash is
   `44070174170b24618cb8539355173fa2e5bb158835a408a751ac52c58baea67f`.
   Android may require allowing "install unknown apps" if sideloading manually;
   it was installed via ADB here.
 
-## 3. AnyDesk — user-level tray (limited)
+## 3. AnyDesk — system-wide service (unattended access)
 
-AnyDesk 8.1.1 is installed for the current user without `sudo`:
+AnyDesk 8.1.1 is installed system-wide from the official `.deb` and runs as a
+root service:
 
-- App files: `~/.local/opt/anydesk/`
-- Launcher: `~/.local/bin/anydesk`
-- Desktop entry/icons: `~/.local/share/applications/anydesk.desktop` and
-  `~/.local/share/icons/hicolor/`
-- User config: `~/.anydesk/`
-- User unit: `anydesk-tray.service` (enabled at GNOME login; runs
-  `anydesk --tray`, which starts its `--local-service` child and registers the
-  machine as online)
+- Binary: `/usr/bin/anydesk`
+- Root service: `/etc/systemd/system/anydesk.service` (enabled, runs as root)
+- Config: `/etc/anydesk/` (the unattended password is stored there as a hash;
+  never print or commit it)
+- Desktop tray autostart: `/etc/xdg/autostart/anydesk_global_tray.desktop`
+  (`/usr/bin/anydesk --tray`)
+- AnyDesk ID: read locally with `/usr/bin/anydesk --get-id` (not published here)
 
-This user-level setup does **not** include the root service under
-`/etc/systemd/system/anydesk.service`, so it cannot set an Unattended Access
-password, accept connections before login, or reconnect after a reboot. The
-AnyDesk ID is shown locally by `anydesk --get-id`; it is not published here.
+The old user-level install under `~/.local/opt/anydesk` and
+`anydesk-tray.service` has been removed. The old
+`install-anydesk-user.sh` script and `anydesk-tray.service` file are retained
+only as a reference for an outgoing-only user-level setup.
+
+### X11 requirement and the Wayland error
+
+AnyDesk's Linux incoming sessions require an X11 desktop. If the desktop is
+running GNOME Wayland, an incoming connection fails with:
+
+```text
+Remote display server is not supported (e.g. Wayland)
+```
+
+That is a desktop-session limitation, not a wrong password or an AnyDesk
+network problem. The fix is already configured on this machine:
+
+- Default session for `hayredin`: `ubuntu-xorg` in AccountsService
+  (`XSession=ubuntu-xorg`) and `~/.dmrc` (`[Desktop]` / `Session=ubuntu-xorg`)
+- GDM autologin for `hayredin` in `/etc/gdm3/custom.conf`
+  (`AutomaticLoginEnable=True`, `AutomaticLogin=hayredin`)
+- The Xorg session appears as **Ubuntu on Xorg** on the login screen if manual
+  selection is ever needed
+
+The change takes effect in a **new graphical session**: log out of Wayland and
+log back in, or reboot. Logging out closes all open apps, so do it when you can
+restart them. Verify the active session and AnyDesk with:
+
+```bash
+echo "$XDG_SESSION_TYPE"          # should print: x11
+loginctl show-session "$XDG_SESSION_ID" -p Type -p Active
+/usr/bin/anydesk --get-id; echo
+/usr/bin/anydesk --get-status; echo
+systemctl is-active anydesk.service
+```
 
 ### Check status
 
 ```bash
-anydesk --get-id; echo
-anydesk --get-status; echo
-systemctl --user status anydesk-tray.service
+systemctl status anydesk.service --no-pager
+/usr/bin/anydesk --get-id; echo
+/usr/bin/anydesk --get-status; echo
 pgrep -a anydesk
 ```
 
-### Reinstall
-
-```bash
-bash system/remote-access/install-anydesk-user.sh
-# or use an already downloaded official .deb:
-# ANYDESK_DEB=/tmp/opencode/downloads/anydesk_8.1.1-1_amd64.deb \
-#   bash system/remote-access/install-anydesk-user.sh
-```
-
-The installer verifies SHA-256
-`133defb9d4902f3659025e9fa3d5847a663988a2c2faacbfe18b6b3fb188a737` before
-extracting into `~/.local/opt/anydesk`. It does not set a password or store
-credentials.
-
-### To enable full unattended access (requires sudo)
+### Reinstall system-wide
 
 Keep the verified package at `~/Downloads/remote-access/anydesk_8.1.1-1_amd64.deb`
-(or use any path to the same `.deb`). Stop the user-level tray first so it does
-not conflict with the root service on port 7070, install the official package,
-set a strong password, and verify that a password hash was stored without
-printing it:
+(or use another path to the same `.deb`). Stop any user-level tray first so it
+does not conflict with the root service on port 7070:
 
 ```bash
-# Stop and remove the user-level tray setup
-systemctl --user disable --now anydesk-tray.service
-rm -f ~/.local/bin/anydesk \
-  ~/.local/share/applications/anydesk.desktop \
-  ~/.config/systemd/user/anydesk-tray.service
+systemctl --user disable --now anydesk-tray.service 2>/dev/null || true
+rm -f ~/.local/bin/anydesk ~/.local/share/applications/anydesk.desktop
+rm -f ~/.config/systemd/user/anydesk-tray.service
 rm -rf ~/.local/opt/anydesk
 systemctl --user daemon-reload
 hash -r
 
-# Install AnyDesk system-wide and enable its root service
 sudo -v
 cd ~/Downloads/remote-access
 sudo apt install ./anydesk_8.1.1-1_amd64.deb
 sudo systemctl enable --now anydesk.service
 ```
 
-Then run this **single line by itself**, type the password at the hidden prompt,
-and press Enter. Do not paste additional commands with it: pasted lines can be
-consumed as the password by `read`.
+The package installs the root service and desktop tray autostart. If you need
+to set or reset the unattended password, run this **single line by itself**,
+type the password at the hidden prompt, and press Enter. Do not paste
+additional commands with it: pasted lines can be consumed as the password by
+`read`.
 
 ```bash
 read -rs -p "New AnyDesk password: " ADPW; echo; [ -n "$ADPW" ] && printf '%s\n' "$ADPW" | sudo /usr/bin/anydesk --set-password; unset ADPW
 ```
 
-Restart the service and verify a password hash was stored without printing it:
+Then restart the service and verify that a password hash is stored without
+printing it:
 
 ```bash
 sudo systemctl restart anydesk.service
@@ -201,28 +220,19 @@ sudo grep -qE '^ad\.(anynet\.pwd_hash|security\.permission_profiles\.[^.]+\.pwd)
   /etc/anydesk/service.conf /etc/anydesk/system.conf \
   && echo "Password stored OK" || echo "Password NOT stored"
 systemctl status anydesk.service --no-pager
-/usr/bin/anydesk --get-id; echo
-/usr/bin/anydesk --get-status; echo
 ```
 
-The system-wide package may assign a new AnyDesk ID; use the value printed by
+A reinstall may assign a new AnyDesk ID; use the value printed by
 `/usr/bin/anydesk --get-id` when connecting from the phone.
 
 ### Notes and limitations
 
-- AnyDesk's official Linux documentation says incoming sessions require an X11
-  desktop session and are not supported on Wayland. This laptop currently runs
-  GNOME Wayland, although an Xorg session (`ubuntu-xorg`) is available at the
-  login screen. Use GNOME RDP or RustDesk for reliable incoming access, or log
-  into the Xorg session when testing incoming AnyDesk connections.
-- User-level AnyDesk can still initiate outgoing connections and may show
-  interactive incoming requests while the desktop session is logged in.
-- Without a stored password, an incoming connection must be accepted manually
-  on the PC.
-- AnyDesk's user-level local service can exit shortly after `--get-id` /
-  `--get-status` queries or an incoming GUI closes. `anydesk-tray.service` uses
-  `Restart=always`, so it comes back online automatically within a few seconds;
-  this is normal for the user-level setup.
+- Incoming AnyDesk connections require X11, so keep the default session set to
+  `ubuntu-xorg` as described above.
+- The unattended password was already set on this machine; it is stored as a
+  hash under `/etc/anydesk/`, not in this repository.
+- For LAN-only connections where AnyDesk cannot connect, use GNOME RDP (port
+  `3389`) or RustDesk.
 
 ## 4. Keeping the laptop reachable with the lid closed
 
@@ -251,5 +261,6 @@ See `../keepawake/README.md` for details and current status.
 - RDP is LAN-only by default; RustDesk works through relay servers, so its
   password is the main protection — use the generated 24-character password.
 - Disable a service when not needed:
-  `systemctl --user disable --now rustdesk.service` or
-  `systemctl --user disable --now gnome-remote-desktop.service`.
+  `systemctl --user disable --now rustdesk.service`,
+  `systemctl --user disable --now gnome-remote-desktop.service`, or
+  `sudo systemctl disable --now anydesk.service`.
