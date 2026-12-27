@@ -183,17 +183,23 @@ sudo -v
 cd ~/Downloads/remote-access
 sudo apt install ./anydesk_8.1.1-1_amd64.deb
 sudo systemctl enable --now anydesk.service
+```
 
-# Set the Unattended Access password (input is hidden)
-read -rsp "New AnyDesk password: " ADPW; echo
-printf '%s\n' "$ADPW" | sudo /usr/bin/anydesk --set-password
-unset ADPW
+Then run this **single line by itself**, type the password at the hidden prompt,
+and press Enter. Do not paste additional commands with it: pasted lines can be
+consumed as the password by `read`.
 
-# Verify password storage without printing the hash
-sudo grep -q '^ad\.anynet\.pwd_hash' /etc/anydesk/service.conf \
+```bash
+read -rs -p "New AnyDesk password: " ADPW; echo; [ -n "$ADPW" ] && printf '%s\n' "$ADPW" | sudo /usr/bin/anydesk --set-password; unset ADPW
+```
+
+Restart the service and verify a password hash was stored without printing it:
+
+```bash
+sudo systemctl restart anydesk.service
+sudo grep -qE '^ad\.(anynet\.pwd_hash|security\.permission_profiles\.[^.]+\.pwd)' \
+  /etc/anydesk/service.conf /etc/anydesk/system.conf \
   && echo "Password stored OK" || echo "Password NOT stored"
-
-# Check service and ID
 systemctl status anydesk.service --no-pager
 /usr/bin/anydesk --get-id; echo
 /usr/bin/anydesk --get-status; echo
